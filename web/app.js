@@ -193,20 +193,8 @@ function renderHeader() {
 }
 
 function renderControls() {
-  const grids = state.data.grids;
-  const sel = el('sel-overlay');
-  if (!sel.options.length) {
-    for (const key of ['resolved_pct', 'ratio', 'spread_pp']) {
-      const opt = document.createElement('option');
-      opt.value = key;
-      opt.textContent = grids[key].label;
-      sel.append(opt);
-    }
-    sel.value = state.overlay;
-    sel.addEventListener('change', () => {
-      state.overlay = sel.value;
-      renderHeatmaps();
-    });
+  if (!el('matrix-controls').dataset.wired) {
+    el('matrix-controls').dataset.wired = '1';
     el('chk-shared').addEventListener('change', (e) => {
       state.sharedScale = e.target.checked; renderHeatmaps();
     });
@@ -217,7 +205,7 @@ function renderControls() {
       state.showValues = e.target.checked; renderHeatmaps();
     });
   }
-  el('overlay-help').textContent = grids[state.overlay].help;
+  renderScaleHelp();
 
   const mobSel = el('sel-mob');
   if (!mobSel.options.length) {
@@ -237,10 +225,22 @@ function renderControls() {
 }
 
 // ---------------------------------------------------------------- heatmaps
+const OVERLAY_METRICS = ['resolved_pct', 'ratio', 'spread_pp'];
+
+function renderScaleHelp() {
+  el('scale-help').textContent = state.sharedScale
+    ? 'T and T+1 share one colour domain, so the same colour means the same '
+      + 'bounce rate in both panels.'
+    : 'T and T+1 are each fitted to their own range, so the same colour means '
+      + 'different rates in the two panels. Good for reading one panel\u2019s '
+      + 'internal structure, misleading for comparing them.';
+}
+
 function renderHeatmaps() {
   const d = state.data;
   const host = el('heatmaps');
   host.innerHTML = '';
+  renderScaleHelp();
 
   const shared = d.grids.t.shared_domain;
   const tDomain = state.sharedScale ? shared : d.grids.t.domain;
@@ -258,15 +258,50 @@ function renderHeatmaps() {
       ? 'Colour domain shared with T.'
       : 'Colour domain fitted to T+1 alone, so it is not comparable with T.',
   }));
-  const overlay = heatmapCard({
-    metric: state.overlay, domain: d.grids[state.overlay].domain,
-    note: d.grids[state.overlay].help,
-  });
-  overlay.classList.add('wide');
-  host.append(overlay);
+  host.append(buildOverlayCard());
 }
 
-function heatmapCard({ metric, domain, note }) {
+/** The overlay panel, with its own metric selector in the header. */
+function buildOverlayCard() {
+  const grid = state.data.grids[state.overlay];
+  const card = heatmapCard({
+    metric: state.overlay,
+    domain: grid.domain,
+    note: grid.help,
+    control: overlaySelect(),
+  });
+  card.classList.add('wide');
+  card.id = 'overlay-card';
+  return card;
+}
+
+function overlaySelect() {
+  const wrap = document.createElement('label');
+  wrap.className = 'hm-ctl';
+  const caption = document.createElement('span');
+  caption.textContent = 'Metric';
+  const sel = document.createElement('select');
+  for (const key of OVERLAY_METRICS) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = state.data.grids[key].label;
+    sel.append(opt);
+  }
+  sel.value = state.overlay;
+  // Swap only this card. Rebuilding all three would recolour T and T+1 for no
+  // reason, and the metric does not affect them.
+  sel.addEventListener('change', () => {
+    state.overlay = sel.value;
+    const fresh = buildOverlayCard();
+    el('overlay-card').replaceWith(fresh);
+    const next = fresh.querySelector('select');
+    if (next) next.focus();
+  });
+  wrap.append(caption, sel);
+  return wrap;
+}
+
+function heatmapCard({ metric, domain, note, control = null }) {
   const d = state.data;
   const grid = d.grids[metric];
   const rings = d.rings[metric] || null;
@@ -278,12 +313,15 @@ function heatmapCard({ metric, domain, note }) {
 
   const head = document.createElement('div');
   head.className = 'hm-head';
-  head.innerHTML =
-    `<div><div class="hm-title">${esc(grid.label)}</div>` +
+  const titles = document.createElement('div');
+  titles.innerHTML =
+    `<div class="hm-title">${esc(grid.label)}</div>` +
     `<div class="hm-meta">${findings.length} anomal` +
     `${findings.length === 1 ? 'y' : 'ies'} ringed ` +
     `(${above} above, ${findings.length - above} below) \u00b7 ` +
-    `${esc(note)}</div></div>`;
+    `${esc(note)}</div>`;
+  head.append(titles);
+  if (control) head.append(control);
   card.append(head);
 
   const body = document.createElement('div');

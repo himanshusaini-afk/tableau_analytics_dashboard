@@ -39,11 +39,9 @@
 <main>
   <!-- ------------------------------------------------------ heatmaps ---- -->
   <section class="tab-panel active" id="panel-matrices" role="tabpanel">
+    <!-- Only controls that affect every panel live here. The overlay metric
+         changes one panel, so its selector sits in that panel's header. -->
     <div class="controls" id="matrix-controls">
-      <label class="ctl">
-        <span>Overlay metric</span>
-        <select id="sel-overlay"></select>
-      </label>
       <label class="ctl check">
         <input type="checkbox" id="chk-shared" checked>
         <span>Shared T / T+1 colour scale</span>
@@ -56,7 +54,7 @@
         <input type="checkbox" id="chk-values">
         <span>Show values</span>
       </label>
-      <p class="ctl-note" id="overlay-help"></p>
+      <p class="ctl-note" id="scale-help"></p>
     </div>
     <div class="heatmaps" id="heatmaps"></div>
     <div class="legend-row">
