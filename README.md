@@ -1,4 +1,4 @@
-# Cohort bounce dashboard — T vs T+1
+# Tableau Analytics — cohort bounce, T vs T+1
 
 A local web dashboard over the Tableau worksheets `Cohortwise POS T` and
 `Cohortwise POS T+`. It answers three questions:

@@ -1,4 +1,4 @@
-/* Cohort bounce dashboard front end.
+/* Tableau Analytics front end.
  *
  * No build step, no framework, no CDN. Heatmaps are a CSS grid of divs and the
  * charts are SVG generated here, which keeps the page working on a machine
@@ -169,10 +169,13 @@ function renderAll() {
 function renderHeader() {
   const m = state.data.meta;
   const s = m.scope;
+  // The heading is the product name, so the subject of the page has to be
+  // stated here or the reader cannot tell what they are looking at.
   el('scope-line').textContent =
-    `${s.partner} \u00b7 ${s.mode} \u00b7 cohorts ${s.cohort_first}\u2013` +
-    `${s.cohort_last} \u00b7 ${m.counts.cohorts}\u00d7${m.counts.mobs} matrix ` +
-    `\u00b7 rule ${m.rule.version}`;
+    `Cohort bounce, T vs T+1 \u00b7 ${s.partner} \u00b7 ${s.mode} \u00b7 ` +
+    `cohorts ${s.cohort_first}\u2013${s.cohort_last} \u00b7 ` +
+    `${m.counts.cohorts}\u00d7${m.counts.mobs} matrix \u00b7 ` +
+    `rule ${m.rule.version}`;
 
   const badge = el('badge-origin');
   badge.textContent = m.origin;

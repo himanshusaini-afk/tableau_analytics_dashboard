@@ -1,5 +1,5 @@
 """
-Local HTTP server for the cohort bounce dashboard.
+Local HTTP server for Tableau Analytics.
 
 Standard library only. The research code in this repository depends on nothing
 but the standard library plus matplotlib, and keeping that property means this
@@ -95,7 +95,7 @@ class PayloadStore:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "BounceDashboard/1.0"
+    server_version = "TableauAnalytics/1.0"
     store: PayloadStore
     web_dir: Path
 

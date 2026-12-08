@@ -1,5 +1,5 @@
 """
-Configuration for the cohort bounce dashboard.
+Configuration for Tableau Analytics.
 
 Every value is overridable by environment variable, so the same code runs on a
 laptop against the saved Tableau view and in a container against a different

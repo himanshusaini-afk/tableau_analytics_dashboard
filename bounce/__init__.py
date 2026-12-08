@@ -1,6 +1,6 @@
 """
-Cohort bounce dashboard: T vs T+1 vintage analysis of the Cohortwise POS
-matrices, served locally.
+Tableau Analytics: T vs T+1 vintage analysis of the Cohortwise POS matrices,
+served locally.
 
 Public surface:
 

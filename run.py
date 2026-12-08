@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Start the cohort bounce dashboard on localhost.
+Start Tableau Analytics on localhost.
 
     python run.py                      # live Tableau, fall back to cache
     python run.py --offline            # cached extract only, no network
@@ -26,8 +26,8 @@ from bounce.server import PayloadStore, build_server            # noqa: E402
 from bounce.tableau import NoDataAvailable, TableauError, load_matrices  # noqa: E402
 
 BANNER = """
-  Cohort bounce dashboard
-  -----------------------
+  Tableau Analytics \u2014 cohort bounce, T vs T+1
+  ------------------------------------------
   url         http://{host}:{port}
   data        {origin}{detail}
   source      as-of {as_of} (UTC)
@@ -43,7 +43,8 @@ BANNER = """
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Serve the cohort bounce T / T+1 dashboard locally.")
+        prog="Tableau Analytics",
+        description="Serve the cohort bounce T / T+1 analysis locally.")
     p.add_argument("--host", help="interface to bind (default 127.0.0.1)")
     p.add_argument("--port", type=int, help="port to bind (default 8787)")
     p.add_argument("--offline", action="store_true",
@@ -116,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _banner(cfg: Config, payload: dict | None, url: str) -> str:
     if payload is None:
-        return (f"\n  Cohort bounce dashboard\n  -----------------------\n"
+        return (f"\n  Tableau Analytics \u2014 cohort bounce, T vs T+1\n"
+                f"  ------------------------------------------\n"
                 f"  url    {url}\n"
                 f"  data   UNAVAILABLE - no live fetch and no cached extract\n"
                 f"         The page will show the error and let you retry.\n")
