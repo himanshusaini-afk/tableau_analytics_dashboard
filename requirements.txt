@@ -1,0 +1,19 @@
+# The dashboard has no third-party runtime dependencies.
+#
+# Everything it needs is in the Python standard library: http.server for
+# serving, urllib for the Tableau REST calls, csv for the worksheet payloads,
+# statistics for median and MAD. The front end is hand-written HTML, CSS and
+# SVG with no build step and no CDN.
+#
+# That is a deliberate choice rather than an oversight. The dashboard runs on a
+# corporate network behind a VPN and a TLS-inspecting proxy, where pip and npm
+# installs are the least reliable part of any deployment, and it must keep
+# working after `git clone` with nothing but a Python interpreter.
+#
+# Requires Python 3.11 or newer.
+#
+#   python run.py
+#
+# Optional, for development only:
+#   ruff>=0.6     linting
+#   pytest>=8     if you add tests

@@ -1,0 +1,24 @@
+# Real portfolio data pulled from Tableau. Never commit customer figures.
+cache/
+*.multipart
+payload*.json
+export/
+
+# Credentials. The dashboard reads a PAT from the environment or from a .env
+# outside this folder; neither belongs in git.
+.env
+*.pat
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Editors and OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

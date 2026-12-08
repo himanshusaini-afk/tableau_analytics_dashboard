@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cohort bounce &mdash; T vs T+1</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <h1>Cohort bounce</h1>
+    <p class="sub" id="scope-line">loading&hellip;</p>
+  </div>
+  <div class="provenance">
+    <span class="badge" id="badge-origin">&mdash;</span>
+    <span class="stamp" id="badge-asof"></span>
+    <button id="btn-refresh" type="button" title="Re-fetch from Tableau">
+      Refresh
+    </button>
+  </div>
+</header>
+
+<div class="banner" id="banner" hidden></div>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" class="tab active" data-tab="matrices" aria-selected="true">
+    Heatmaps
+  </button>
+  <button role="tab" class="tab" data-tab="trends" aria-selected="false">
+    Trends &amp; gaps
+  </button>
+  <button role="tab" class="tab" data-tab="explain" aria-selected="false">
+    Explanation
+  </button>
+</nav>
+
+<main>
+  <!-- ------------------------------------------------------ heatmaps ---- -->
+  <section class="tab-panel active" id="panel-matrices" role="tabpanel">
+    <div class="controls" id="matrix-controls">
+      <label class="ctl">
+        <span>Overlay metric</span>
+        <select id="sel-overlay"></select>
+      </label>
+      <label class="ctl check">
+        <input type="checkbox" id="chk-shared" checked>
+        <span>Shared T / T+1 colour scale</span>
+      </label>
+      <label class="ctl check">
+        <input type="checkbox" id="chk-rings" checked>
+        <span>Ring anomalies</span>
+      </label>
+      <label class="ctl check">
+        <input type="checkbox" id="chk-values">
+        <span>Show values</span>
+      </label>
+      <p class="ctl-note" id="overlay-help"></p>
+    </div>
+    <div class="heatmaps" id="heatmaps"></div>
+    <div class="legend-row">
+      <div class="legend-item"><span class="swatch ring-above"></span>
+        anomaly above the vintage norm</div>
+      <div class="legend-item"><span class="swatch ring-below"></span>
+        anomaly below the vintage norm</div>
+      <div class="legend-item"><span class="swatch state-blank"></span>
+        never reported</div>
+      <div class="legend-item"><span class="swatch state-zero"></span>
+        observed 0.00% &mdash; billing cycle had just opened</div>
+      <div class="legend-item"><span class="swatch state-nopair"></span>
+        no paired T+1 reading</div>
+    </div>
+  </section>
+
+  <!-- -------------------------------------------------------- trends ---- -->
+  <section class="tab-panel" id="panel-trends" role="tabpanel">
+    <div class="controls">
+      <label class="ctl">
+        <span>Loan age (MOB) for the cohort charts</span>
+        <select id="sel-mob"></select>
+      </label>
+      <p class="ctl-note" id="mob-note"></p>
+    </div>
+    <div class="charts" id="charts"></div>
+    <div class="card">
+      <h3>Paired readings at the selected loan age</h3>
+      <div class="table-wrap" id="spread-table"></div>
+    </div>
+  </section>
+
+  <!-- --------------------------------------------------- explanation ---- -->
+  <section class="tab-panel" id="panel-explain" role="tabpanel">
+    <div id="explain"></div>
+  </section>
+</main>
+
+<div class="tooltip" id="tooltip" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
