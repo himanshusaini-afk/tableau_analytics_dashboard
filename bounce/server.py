@@ -20,11 +20,12 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .analysis import build_payload
 from .config import Config
-from .tableau import NoDataAvailable, TableauError, load_matrices
+from .tableau import (MeasureUnavailable, NoDataAvailable, TableauError,
+                      fetch_extract, matrices_from)
 
 log = logging.getLogger(__name__)
 
@@ -41,17 +42,22 @@ CONTENT_TYPES = {
 
 
 class PayloadStore:
-    """Caches the computed payload and serialises concurrent rebuilds.
+    """Caches the extract and one payload per measure family.
 
     A live Tableau fetch takes several seconds, so without this every browser
-    tab would trigger its own fetch. The lock means a burst of requests waits
-    on one rebuild instead of stampeding the API.
+    tab would trigger its own. The lock means a burst of requests waits on one
+    rebuild instead of stampeding the API.
+
+    The extract is cached separately from the payloads because a single
+    /allData response carries every worksheet. Switching measure family is
+    then a reparse of bytes already held, with no network call.
     """
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._lock = threading.Lock()
-        self._payload: dict | None = None
+        self._extract = None
+        self._payloads: dict[str, dict] = {}
         self._built_at: float = 0.0
         self._error: str | None = None
 
@@ -59,39 +65,60 @@ class PayloadStore:
     def age_seconds(self) -> float:
         return 0.0 if not self._built_at else time.time() - self._built_at
 
-    def get(self, force: bool = False, prefer_live: bool | None = None) -> dict:
+    def get(self, measure: str | None = None, force: bool = False,
+            prefer_live: bool | None = None) -> dict:
+        key = measure or self.cfg.measure
         with self._lock:
-            fresh_enough = (self._payload is not None
-                            and self.age_seconds < self.cfg.payload_ttl_seconds)
-            if fresh_enough and not force:
-                return self._payload
-            return self._rebuild(prefer_live=prefer_live)
+            stale = self.age_seconds >= self.cfg.payload_ttl_seconds
+            if force or stale or self._extract is None:
+                self._refetch(prefer_live=prefer_live)
+            if key not in self._payloads:
+                self._payloads[key] = self._build(key)
+            return self._payloads[key]
 
-    def _rebuild(self, prefer_live: bool | None = None) -> dict:
+    def _refetch(self, prefer_live: bool | None = None) -> None:
+        self._extract = fetch_extract(self.cfg, prefer_live=prefer_live)
+        self._payloads.clear()
+        self._built_at = time.time()
+        self._error = None
+
+    def _build(self, measure: str) -> dict:
         started = time.time()
-        matrices = load_matrices(self.cfg, prefer_live=prefer_live)
-        payload = build_payload(matrices, self.cfg)
+        cfg = self.cfg.for_measure(measure)
+        matrices = matrices_from(self._extract, cfg)
+        payload = build_payload(matrices, cfg)
         payload["meta"]["build_seconds"] = round(time.time() - started, 2)
-        self._payload, self._built_at, self._error = payload, time.time(), None
-        log.info("payload rebuilt in %.2fs (origin=%s, %d T findings)",
-                 payload["meta"]["build_seconds"], matrices.origin,
+        log.info("payload built for %s in %.2fs (origin=%s, %d T findings)",
+                 measure, payload["meta"]["build_seconds"], matrices.origin,
                  payload["meta"]["counts"]["findings_t"])
         return payload
 
     def health(self) -> dict:
-        payload = self._payload
+        extract = self._extract
         return {
-            "status": "ok" if payload else "no-data",
+            "status": "ok" if self._payloads else "no-data",
             "payload_age_seconds": round(self.age_seconds, 1),
             "payload_ttl_seconds": self.cfg.payload_ttl_seconds,
-            "origin": payload["meta"]["origin"] if payload else None,
-            "source_as_of_utc": (payload["meta"]["source_as_of_utc"]
-                                 if payload else None),
+            "measures_built": sorted(self._payloads),
+            "origin": extract.origin if extract else None,
+            "source_as_of_utc": extract.source_as_of_utc if extract else None,
             "last_error": self._error,
         }
 
     def note_error(self, message: str) -> None:
         self._error = message
+
+
+def _measure_of(query: dict) -> str | None:
+    """Read ?measure= from a query string.
+
+    Values are not validated here: an unknown or empty family is rejected by
+    matrices_from with a message naming the worksheets it looked for, which is
+    more useful than a generic 400.
+    """
+    values = query.get("measure") or []
+    first = values[0].strip() if values else ""
+    return first or None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -126,39 +153,49 @@ class Handler(BaseHTTPRequestHandler):
 
     # -------------------------------------------------------------- routing
     def do_GET(self) -> None:                                   # noqa: N802
-        path = urlparse(self.path).path
-        if path.startswith("/api/"):
-            self._api_get(path)
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/api/"):
+            self._api_get(parsed.path, parse_qs(parsed.query))
         else:
-            self._static(path)
+            self._static(parsed.path)
 
     def do_HEAD(self) -> None:                                  # noqa: N802
         self.do_GET()
 
     def do_POST(self) -> None:                                  # noqa: N802
-        path = urlparse(self.path).path
-        if path == "/api/refresh":
-            self._with_payload(force=True, prefer_live=True)
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/refresh":
+            self._with_payload(force=True, prefer_live=True,
+                               measure=_measure_of(parse_qs(parsed.query)))
         else:
-            self._error(HTTPStatus.NOT_FOUND, f"no POST route for {path}")
+            self._error(HTTPStatus.NOT_FOUND,
+                        f"no POST route for {parsed.path}")
 
-    def _api_get(self, path: str) -> None:
+    def _api_get(self, path: str, query: dict) -> None:
         if path in ("/api/dashboard", "/api/payload.json"):
-            self._with_payload(force=False)
+            self._with_payload(force=False, measure=_measure_of(query))
         elif path == "/api/health":
             self._json(HTTPStatus.OK, self.store.health())
         else:
             self._error(HTTPStatus.NOT_FOUND, f"no route for {path}")
 
-    def _with_payload(self, force: bool, prefer_live: bool | None = None) -> None:
+    def _with_payload(self, force: bool, prefer_live: bool | None = None,
+                      measure: str | None = None) -> None:
         try:
-            payload = self.store.get(force=force, prefer_live=prefer_live)
+            payload = self.store.get(measure=measure, force=force,
+                                     prefer_live=prefer_live)
         except NoDataAvailable as e:
             self.store.note_error(str(e))
             self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(e),
                         "Connect to the network that can reach Tableau, or "
                         "point BOUNCE_SEED_CACHE_DIRS at a directory holding "
                         "a saved .multipart response.")
+        except MeasureUnavailable as e:
+            # A request problem, not a connection or credential problem.
+            self._error(HTTPStatus.BAD_REQUEST, str(e),
+                        "Pick a measure the page lists as available. Empty "
+                        "families are published by the view but not yet "
+                        "populated by Tableau, and nothing here can fill them.")
         except TableauError as e:
             self.store.note_error(str(e))
             self._error(HTTPStatus.BAD_GATEWAY, str(e),

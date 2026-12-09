@@ -32,6 +32,7 @@ BANNER = """
   data        {origin}{detail}
   source      as-of {as_of} (UTC)
   scope       {partner} / {mode} / cohorts {first}..{last}
+  measures    {measures}
   matrix      {cohorts} cohorts x {mobs} loan ages, {reported} reported cells
   findings    {findings} on T, {findings_tp} on T+1, {findings_res} on resolution
   rule        {rule}
@@ -47,6 +48,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Serve the cohort bounce T / T+1 analysis locally.")
     p.add_argument("--host", help="interface to bind (default 127.0.0.1)")
     p.add_argument("--port", type=int, help="port to bind (default 8787)")
+    p.add_argument("--measure", metavar="NAME",
+                   help="measure family to open with (POS, Count, SA). "
+                        "Only families Tableau has populated can be read; the "
+                        "page lists the rest as unavailable.")
     p.add_argument("--offline", action="store_true",
                    help="skip the live fetch and use the newest cached "
                         "extract")
@@ -67,6 +72,12 @@ def make_config(args: argparse.Namespace) -> Config:
         overrides["port"] = args.port
     if args.offline:
         overrides["prefer_live"] = False
+    if args.measure:
+        # An explicit sheet override would pin one family and silently ignore
+        # the flag, so drop it.
+        overrides["measure"] = args.measure
+        overrides["sheet_t_override"] = ""
+        overrides["sheet_t_plus_override"] = ""
     return Config(**overrides)
 
 
@@ -127,11 +138,15 @@ def _banner(cfg: Config, payload: dict | None, url: str) -> str:
     scope = meta["scope"]
     detail = (f" ({meta['cache_file']})"
               if meta["origin"] == "cache" and meta["cache_file"] else "")
+    measures = ", ".join(
+        f"{m['id']} ({m['t_rows']} rows)" if m["available"]
+        else f"{m['id']} (no data)"
+        for m in meta.get("measures", [])) or "unknown"
     return BANNER.format(
         host=cfg.host, port=cfg.port,
         origin=meta["origin"], detail=detail,
         as_of=meta["source_as_of_utc"] or "unknown",
-        partner=scope["partner"], mode=scope["mode"],
+        partner=scope["partner"], mode=scope["mode"], measures=measures,
         first=scope["cohort_first"], last=scope["cohort_last"],
         cohorts=counts["cohorts"], mobs=counts["mobs"],
         reported=counts["cells_reported"],

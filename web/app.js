@@ -105,6 +105,8 @@ const state = {
   showRings: true,
   showValues: false,
   mob: null,
+  measure: null,          // null = whatever the server opens with
+  chartLabels: 'gap',     // gap | resolved | both | none
 };
 
 // ------------------------------------------------------------------ tooltip
@@ -129,14 +131,22 @@ async function load(force) {
   const btn = el('btn-refresh');
   btn.disabled = true;
   btn.textContent = force ? 'Fetching\u2026' : 'Loading\u2026';
+  const query = state.measure ? `?measure=${encodeURIComponent(state.measure)}`
+                              : '';
   try {
-    const res = await fetch(force ? '/api/refresh' : '/api/dashboard',
-                            { method: force ? 'POST' : 'GET' });
+    const res = await fetch(
+      (force ? '/api/refresh' : '/api/dashboard') + query,
+      { method: force ? 'POST' : 'GET' });
     const body = await res.json();
     if (!res.ok) throw new Error(body.hint ? `${body.error} ${body.hint}`
                                            : body.error || res.statusText);
     state.data = body;
-    if (state.mob === null) state.mob = body.meta.focus_mob;
+    state.measure = body.meta.measure;
+    // A different measure family can expose a different set of loan ages, so
+    // a remembered MOB may no longer exist.
+    if (state.mob === null || !body.mobs.includes(state.mob)) {
+      state.mob = body.meta.focus_mob;
+    }
     renderAll();
     setBanner(null);
   } catch (e) {
@@ -185,10 +195,50 @@ function renderHeader() {
     ? `source as-of ${m.source_as_of_utc || 'unknown'} UTC`
     : `cached extract written ${m.retrieved_at_utc || '?'}`;
 
+  renderMeasureSelect();
+
   if (m.origin === 'cache') {
     setBanner(`Live Tableau fetch unavailable, so these are the numbers from ` +
               `the cached extract ${m.cache_file}. The datasource may have ` +
               `refreshed since. Press Refresh to retry.`);
+  }
+}
+
+/**
+ * Measure family selector, built from what the extract actually contains.
+ *
+ * The view publishes a worksheet pair per family but only populates some of
+ * them. Unpopulated families are listed and disabled rather than hidden, so it
+ * is clear they exist and are simply empty, and they light up on their own
+ * once Tableau starts filling them.
+ */
+function renderMeasureSelect() {
+  const measures = state.data.meta.measures || [];
+  const ctl = el('measure-ctl');
+  const sel = el('sel-measure');
+  if (measures.length < 2) { ctl.hidden = true; return; }
+  ctl.hidden = false;
+
+  sel.innerHTML = '';
+  for (const m of measures) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.available ? m.label : `${m.label} (no data)`;
+    opt.disabled = !m.available;
+    sel.append(opt);
+  }
+  sel.value = state.data.meta.measure;
+
+  const available = measures.filter((m) => m.available).length;
+  sel.title = `${available} of ${measures.length} measure families carry `
+            + `data in this extract`;
+
+  if (!sel.dataset.wired) {
+    sel.dataset.wired = '1';
+    sel.addEventListener('change', () => {
+      state.measure = sel.value;
+      load(false);
+    });
   }
 }
 
@@ -543,9 +593,12 @@ function niceTicks(lo, hi, count) {
 function lineChart(opts) {
   const {
     categories, series, band = null, yLabel = '', xLabel = '',
-    height = 300, rotateX = true, refLines = [], annotations = [],
+    height = 300, rotateX = true, refLines = [], pairLabels = [],
     yUnit = '', yZero = false,
   } = opts;
+  // With many categories every label would collide, so thin them out rather
+  // than overlap them.
+  const labelStride = categories.length > 24 ? 2 : 1;
 
   const width = 1000;
   const margin = { top: 14, right: 18, bottom: rotateX ? 62 : 34, left: 54 };
@@ -677,6 +730,15 @@ function lineChart(opts) {
         svg.append(dot);
       });
     }
+    if (s.pointLabels) {
+      categories.forEach((cat, i) => {
+        if (i % labelStride || !Number.isFinite(s.values[i])) return;
+        svg.append(svgEl('text', {
+          x: x(i), y: y(s.values[i]) + (s.labelDy ?? -8),
+          'text-anchor': 'middle', class: 'pt-value', fill: s.color,
+        }, s.values[i].toFixed(1)));
+      });
+    }
     if (s.endLabel) {
       for (let i = categories.length - 1; i >= 0; i -= 1) {
         if (Number.isFinite(s.values[i])) {
@@ -690,46 +752,15 @@ function lineChart(opts) {
     }
   }
 
-  // Annotations: a callout anchored to a category and value. Boxes are placed
-  // left to right and pushed down whenever one would overlap a box already
-  // placed, so adjacent findings stay readable instead of stacking on top of
-  // each other.
-  const placed = [];
-  for (const a of annotations.slice().sort((p, q) => p.index - q.index)) {
-    const ax = x(a.index);
-    const ay = y(a.value);
-    const lines = a.lines;
-    const w = Math.max(...lines.map((t) => t.length)) * 5.1 + 12;
-    const h = lines.length * 11 + 8;
-    let bx = ax - w / 2;
-    bx = Math.max(margin.left + 1, Math.min(width - margin.right - w - 1, bx));
-    let by = Math.min(margin.top + plotH - h - 2, ay + 12);
-    const overlaps = (candidate) => placed.some((p) =>
-      bx < p.x + p.w + 4 && bx + w + 4 > p.x
-      && candidate < p.y + p.h + 3 && candidate + h + 3 > p.y);
-    let guard = 0;
-    while (overlaps(by) && guard < 8) { by += h + 5; guard += 1; }
-    if (by + h > margin.top + plotH) {
-      by = Math.max(margin.top + 2, ay - h - 12);
-      guard = 0;
-      while (overlaps(by) && guard < 8) { by -= h + 5; guard += 1; }
-    }
-    placed.push({ x: bx, y: by, w, h });
-    svg.append(svgEl('line', {
-      x1: ax, y1: ay, x2: ax, y2: by + (by < ay ? h : 0), stroke: '#856404',
-      'stroke-width': 0.9, 'stroke-dasharray': '2 2',
-    }));
-    svg.append(svgEl('rect', {
-      x: bx, y: by, width: w, height: h, rx: 4,
-      fill: '#fff8e1', stroke: '#d6b65c', 'stroke-width': 0.9,
-    }));
-    lines.forEach((t, k) => {
-      svg.append(svgEl('text', {
-        x: bx + w / 2, y: by + 13 + k * 11, 'text-anchor': 'middle',
-        fill: '#6b5200', 'font-size': 9.5,
-      }, t));
-    });
-  }
+  // One label per category, centred in the band. Drawn after the lines so the
+  // halo sits over them.
+  pairLabels.forEach((lab) => {
+    if (lab.index % labelStride) return;
+    svg.append(svgEl('text', {
+      x: x(lab.index), y: y(lab.value) + 3.5, 'text-anchor': 'middle',
+      class: lab.strong ? 'pair-value strong' : 'pair-value',
+    }, lab.text));
+  });
 
   if (yLabel) {
     svg.append(svgEl('text', {
@@ -750,11 +781,17 @@ function lineChart(opts) {
   return holder;
 }
 
-function chartCard(title, sub, holder, legend) {
+function chartCard(title, sub, holder, legend, control = null) {
   const card = document.createElement('div');
   card.className = 'card';
-  card.innerHTML = `<h3>${esc(title)}</h3>` +
-                   `<div class="card-sub">${inlineFmt(sub)}</div>`;
+  const head = document.createElement('div');
+  head.className = 'hm-head';
+  const titles = document.createElement('div');
+  titles.innerHTML = `<div class="hm-title">${esc(title)}</div>` +
+                     `<div class="hm-meta">${inlineFmt(sub)}</div>`;
+  head.append(titles);
+  if (control) head.append(control);
+  card.append(head);
   card.append(holder);
   if (legend && legend.length) {
     const lg = document.createElement('div');
@@ -774,6 +811,53 @@ const C_T = '#c0392b';
 const C_TP = '#2980b9';
 const C_GAP = '#95a5a6';
 const C_RES = '#148f77';
+
+const LABEL_MODES = [
+  ['gap', 'Gap, T \u2212 T+1 (pp)'],
+  ['resolved', 'Resolved (% of T)'],
+  ['both', 'Both lines separately'],
+  ['none', 'No labels'],
+];
+
+function labelCaption() {
+  switch (state.chartLabels) {
+    case 'gap':
+      return 'Each cohort is labelled once, in the band, with the gap in '
+           + 'percentage points. Bold means the gap is itself unusual for '
+           + 'this loan age.';
+    case 'resolved':
+      return 'Each cohort is labelled once, in the band, with the share of '
+           + 'the T bounce that cleared. Bold means the gap is itself '
+           + 'unusual for this loan age.';
+    case 'both':
+      return 'Both readings are labelled on their own line.';
+    default:
+      return 'Labels are off; hover a point for its value.';
+  }
+}
+
+function labelSelect() {
+  const wrap = document.createElement('label');
+  wrap.className = 'hm-ctl';
+  const caption = document.createElement('span');
+  caption.textContent = 'Labels';
+  const sel = document.createElement('select');
+  for (const [value, text] of LABEL_MODES) {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = text;
+    sel.append(opt);
+  }
+  sel.value = state.chartLabels;
+  sel.addEventListener('change', () => {
+    state.chartLabels = sel.value;
+    renderTrends();
+    const next = el('charts').querySelector('.hm-ctl select');
+    if (next) next.focus();
+  });
+  wrap.append(caption, sel);
+  return wrap;
+}
 
 function renderTrends() {
   const d = state.data;
@@ -799,35 +883,51 @@ function renderTrends() {
 
   // ---- chart 1: T vs T+1 with the gap shaded
   const cats = rows.map((r) => r.cohort);
-  const annotations = rows
-    .map((r, i) => ({ r, i }))
-    .filter(({ r }) => r.spread_z !== null && Math.abs(r.spread_z) >= 3)
-    .slice(0, 4)
-    .map(({ r, i }) => ({
-      index: i, value: r.t_plus,
-      lines: [`${r.cohort}: spread ${r.spread_pp.toFixed(2)}pp`,
-              `only ${r.resolved_pct.toFixed(0)}% resolved (z ${
-                r.spread_z >= 0 ? '+' : ''}${r.spread_z.toFixed(1)})`],
-    }));
+  const unit = state.data.grids.t.unit;
+
+  // One label per cohort, in the middle of the band. Two points are being
+  // compared, so the label is the comparison, not the two readings: a number
+  // on each line would double the ink and still leave the reader subtracting.
+  const pairLabels = [];
+  if (state.chartLabels === 'gap' || state.chartLabels === 'resolved') {
+    const useGap = state.chartLabels === 'gap';
+    rows.forEach((r, i) => {
+      const v = useGap ? r.spread_pp : r.resolved_pct;
+      if (v === null || v === undefined) return;
+      pairLabels.push({
+        index: i,
+        value: (r.t + r.t_plus) / 2,
+        text: useGap ? v.toFixed(1) : `${v.toFixed(0)}%`,
+        strong: r.spread_z !== null && Math.abs(r.spread_z) >= 3,
+      });
+    });
+  }
+  const pointLabels = state.chartLabels === 'both';
 
   host.append(chartCard(
     `T vs T+1 at MOB ${mob}, by origination cohort`,
     'The shaded gap is bounce that cleared by the next presentation. A gap ' +
     'that narrows while T rises means the new bounce is **not** clearing, ' +
-    'which points away from a presentation timing effect.',
+    'which points away from a presentation timing effect. ' +
+    labelCaption(),
     lineChart({
       categories: cats,
       series: [
-        { name: 'T', color: C_T, values: rows.map((r) => r.t) },
-        { name: 'T+1', color: C_TP, values: rows.map((r) => r.t_plus) },
+        // T is the upper line, so its labels go above; T+1's go below.
+        { name: 'T', color: C_T, values: rows.map((r) => r.t),
+          pointLabels, labelDy: -9 },
+        { name: 'T+1', color: C_TP, values: rows.map((r) => r.t_plus),
+          pointLabels, labelDy: 16 },
       ],
       band: { from: 0, to: 1, color: C_GAP, opacity: 0.32 },
-      yLabel: 'bounce % (POS)', xLabel: 'origination cohort',
-      yUnit: '%', height: 330, annotations,
+      yLabel: `bounce % (${state.data.meta.measure})`,
+      xLabel: 'origination cohort',
+      yUnit: unit, height: 350, pairLabels,
     }),
     [{ name: 'T (first presentation)', color: C_T },
      { name: 'T+1 (next presentation)', color: C_TP },
-     { name: 'resolved by T+1', color: C_GAP, fill: true, opacity: 0.32 }]));
+     { name: 'resolved by T+1', color: C_GAP, fill: true, opacity: 0.32 }],
+    labelSelect()));
 
   // ---- chart 2: resolution rate
   const resolved = rows.map((r) => r.resolved_pct);
@@ -842,11 +942,12 @@ function renderTrends() {
     'than a timing artefact.',
     lineChart({
       categories: cats,
-      series: [{ name: 'resolved %', color: C_RES, values: resolved }],
+      series: [{ name: 'resolved %', color: C_RES, values: resolved,
+                 pointLabels: state.chartLabels !== 'none', labelDy: -9 }],
       refLines: median === null ? []
         : [{ value: median, label: `median ${median.toFixed(0)}%` }],
       yLabel: 'resolved (% of T bounce)', xLabel: 'origination cohort',
-      yUnit: '%', height: 260, yZero: true,
+      yUnit: '%', height: 275, yZero: true,
     }),
     [{ name: 'share of T bounce resolved by T+1', color: C_RES },
      { name: 'median across these cohorts', color: '#8795a1', dashed: true }]));

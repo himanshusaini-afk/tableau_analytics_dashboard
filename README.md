@@ -22,6 +22,7 @@ python run.py                 # http://127.0.0.1:8787
 python run.py                       # live Tableau, falling back to cache
 python run.py --offline             # cached extract only, no network
 python run.py --port 9000 --host 0.0.0.0
+python run.py --measure POS         # measure family to open with
 python run.py --export payload.json # build the payload and exit
 ```
 
@@ -40,6 +41,31 @@ Copy `.env.example` to `.env` for the file route. Every other setting is an
 environment variable too; `.env.example` lists them all. A Tableau Cloud PAT
 expires after 15 consecutive unused days, and creating a new token with the
 same name silently invalidates the old one.
+
+## Measure families
+
+The view publishes one worksheet pair per measure family, and the dashboard
+builds its **Measure** selector from whatever the response actually contains
+rather than from a hardcoded list:
+
+| Family | Worksheets | Today |
+|---|---|---|
+| `POS` | `Cohortwise POS T` / `Cohortwise POS T+` | 210 rows each |
+| `Count` | `Cohortwise Count T` / `Cohortwise Count T+` | published, empty |
+| `SA` | `Cohortwise SA T` / `Cohortwise SA T+` | published, empty |
+
+Empty families are listed and disabled rather than hidden, so it is clear they
+exist and are simply not populated yet. They light up on their own, with no
+code change, once Tableau starts filling them. Requesting one anyway returns
+HTTP 400 naming the worksheets it looked in and their row counts.
+
+A single `/allData` call returns every worksheet, so switching family is a
+reparse of bytes already held and costs no network round trip. The server
+caches the extract once and one payload per family.
+
+If a future view names its worksheets differently, override
+`BOUNCE_SHEET_TEMPLATE`, or pin `BOUNCE_SHEET_T` and `BOUNCE_SHEET_T_PLUS`
+exactly.
 
 ## The three tabs
 
@@ -61,6 +87,14 @@ vintage median, the deviation, the modified z and the history length.
 **Trends & gaps.** T against T+1 across cohorts at a selected loan age with the
 gap shaded; the resolution rate with its median; ageing curves with flagged
 cohorts picked out; and the median gap across every loan age.
+
+Every cohort is labelled, not just the notable ones. Because the chart compares
+two points per cohort, the default labels the **comparison** once in the middle
+of the band rather than putting a number on each line, which would double the
+ink and still leave the reader subtracting. The **Labels** control switches
+between the gap in percentage points, the resolved share, both lines labelled
+separately, and off. Labels thin out automatically when a loan age has more
+than 24 cohorts.
 
 **Explanation.** A generated summary: the headline, per-cohort verdicts, the
 shape test, the driver split, the resolution trend, every flagged cell, the
@@ -141,8 +175,9 @@ dashboard/
 | Route | Returns |
 |---|---|
 | `GET /api/dashboard` | the whole payload; cached for 15 minutes |
+| `GET /api/dashboard?measure=POS` | the payload for one measure family |
 | `POST /api/refresh` | forces a live re-fetch, then the payload |
-| `GET /api/health` | origin, payload age, last error |
+| `GET /api/health` | origin, payload age, families built, last error |
 
 One payload holds everything, so the front end never orchestrates partial
 state and the whole dashboard is reproducible from a single saved file:

@@ -12,17 +12,23 @@ Public surface:
 from .analysis import build_payload
 from .config import Config
 from .detect import Thresholds, scan, spread_series
-from .tableau import NoDataAvailable, TableauError, load_matrices
+from .tableau import (MeasureUnavailable, NoDataAvailable, TableauError,
+                      discover_measures, fetch_extract, load_matrices,
+                      matrices_from)
 
 __version__ = "1.0.0"
 
 __all__ = [
     "Config",
+    "MeasureUnavailable",
     "NoDataAvailable",
     "TableauError",
     "Thresholds",
     "build_payload",
+    "discover_measures",
+    "fetch_extract",
     "load_matrices",
+    "matrices_from",
     "scan",
     "spread_series",
     "__version__",

@@ -14,6 +14,12 @@
     <p class="sub" id="scope-line">loading&hellip;</p>
   </div>
   <div class="provenance">
+    <!-- Data-scope control: it changes both tabs, so it lives in the page
+         header rather than in either tab's control bar. -->
+    <label class="hm-ctl" id="measure-ctl" hidden>
+      <span>Measure</span>
+      <select id="sel-measure"></select>
+    </label>
     <span class="badge" id="badge-origin">&mdash;</span>
     <span class="stamp" id="badge-asof"></span>
     <button id="btn-refresh" type="button" title="Re-fetch from Tableau">

@@ -470,6 +470,8 @@ def build_payload(matrices: Matrices, cfg: Config) -> dict:
             "origin": matrices.origin,
             "cache_file": matrices.cache_file,
             "worksheets": list(matrices.worksheets),
+            "measure": matrices.measure or cfg.measure,
+            "measures": [dict(m) for m in matrices.measures_available],
             "scope": cfg.scope(),
             "rule": cfg.rule_settings(),
             "focus_mob": focus_mob,

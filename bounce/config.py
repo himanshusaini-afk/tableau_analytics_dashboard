@@ -9,7 +9,7 @@ are read at call time by `tableau.Credentials`.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 PKG_DIR = Path(__file__).resolve().parent        # dashboard/bounce
@@ -62,10 +62,19 @@ class Config:
         "TABLEAU_VIEW_ID", "5189a1d3-b8ce-4b91-8abb-b114a711b2b7"))
     datasource_luid: str = field(default_factory=lambda: _str(
         "TABLEAU_DATASOURCE_LUID", "b7ed3aca-b9d9-474f-bc53-2e1e988be211"))
-    sheet_t: str = field(default_factory=lambda: _str(
-        "BOUNCE_SHEET_T", "Cohortwise POS T"))
-    sheet_t_plus: str = field(default_factory=lambda: _str(
-        "BOUNCE_SHEET_T_PLUS", "Cohortwise POS T+"))
+    # Which measure family to read. The view publishes one worksheet pair per
+    # family and today only POS carries rows, but the others are already in
+    # the response, so the selector is driven by what the data contains rather
+    # than by a hardcoded list.
+    measure: str = field(default_factory=lambda: _str("BOUNCE_MEASURE", "POS"))
+    sheet_template: str = field(default_factory=lambda: _str(
+        "BOUNCE_SHEET_TEMPLATE", "Cohortwise {measure} {flag}"))
+    # Explicit overrides win over the template, for a view that names its
+    # worksheets differently.
+    sheet_t_override: str = field(default_factory=lambda: _str(
+        "BOUNCE_SHEET_T", ""))
+    sheet_t_plus_override: str = field(default_factory=lambda: _str(
+        "BOUNCE_SHEET_T_PLUS", ""))
 
     # ------------------------------------------------------------ scope
     # The saved view state this data reflects. Tableau's vf_ filters do NOT
@@ -78,8 +87,6 @@ class Config:
         "BOUNCE_COHORT_LAST", "10-2026"))
     partner_label: str = field(default_factory=lambda: _str(
         "BOUNCE_PARTNER_LABEL", "Samsung Mobility"))
-    mode_label: str = field(default_factory=lambda: _str(
-        "BOUNCE_MODE_LABEL", "POS"))
 
     # -------------------------------------------------------- detection
     min_history: int = field(default_factory=lambda: _int(
@@ -125,6 +132,33 @@ class Config:
         return f"{self.server}/api/{self.api_version}"
 
     @property
+    def mode_label(self) -> str:
+        """Display label for the measure family, e.g. POS, Count, SA."""
+        return self.measure
+
+    @property
+    def sheet_t(self) -> str:
+        return self.sheet_t_override or self.sheet_name(self.measure, "T")
+
+    @property
+    def sheet_t_plus(self) -> str:
+        return self.sheet_t_plus_override or self.sheet_name(self.measure, "T+")
+
+    def sheet_name(self, measure: str, flag: str) -> str:
+        return self.sheet_template.format(measure=measure, flag=flag)
+
+    def for_measure(self, measure: str) -> "Config":
+        """A copy reading a different measure family.
+
+        Overrides are dropped, because an explicit sheet name pins one family
+        and would silently ignore the switch.
+        """
+        if measure == self.measure:
+            return self
+        return replace(self, measure=measure,
+                       sheet_t_override="", sheet_t_plus_override="")
+
+    @property
     def seed_cache_dirs(self) -> tuple[Path, ...]:
         """Read-only directories searched for a previously saved /allData body.
 
@@ -160,6 +194,7 @@ class Config:
         return {
             "cohort_first": self.cohort_first,
             "cohort_last": self.cohort_last,
+            "measure": self.measure,
             "sheet_t": self.sheet_t,
             "sheet_t_plus": self.sheet_t_plus,
             "view_id": self.view_id,

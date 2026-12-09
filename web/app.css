@@ -348,6 +348,21 @@ svg.chart .ax-line { stroke: var(--rule); stroke-width: 1; }
 svg.chart .grid-line { stroke: var(--rule-soft); stroke-width: 1; }
 svg.chart .ax-title { fill: var(--ink-soft); font-size: 11px; }
 svg.chart .pt-label { fill: var(--ink); font-size: 9.5px; }
+
+/* Value labels sit over lines and the shaded band, so they get a white halo
+   drawn underneath the glyphs. paint-order puts the stroke behind the fill,
+   which avoids drawing each label twice. */
+svg.chart .pt-value,
+svg.chart .pair-value {
+  font-size: 9.5px;
+  font-weight: 600;
+  stroke: #fff;
+  stroke-width: 2.6px;
+  stroke-linejoin: round;
+  paint-order: stroke fill;
+}
+svg.chart .pair-value { fill: #3f4a54; }
+svg.chart .pair-value.strong { fill: #8a1a10; font-size: 10.5px; }
 svg.chart .ref-line { stroke: var(--ink-faint); stroke-width: 1;
                       stroke-dasharray: 4 3; }
 .chart-legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12.5px;

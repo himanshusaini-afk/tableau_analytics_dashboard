@@ -74,6 +74,15 @@ class TableauError(RuntimeError):
     """Any failure talking to Tableau."""
 
 
+class MeasureUnavailable(TableauError):
+    """The requested measure family is unknown, or published but empty.
+
+    Distinct from TableauError because it is a problem with the request, not
+    with the connection or the credentials, and the two deserve different
+    status codes and different advice.
+    """
+
+
 class NoDataAvailable(RuntimeError):
     """Neither a live fetch nor a cached body could supply data."""
 
@@ -330,6 +339,25 @@ def _rows(sheets: dict[str, str], sheet: str) -> list[dict]:
 
 
 @dataclass
+class Extract:
+    """One /allData response: every worksheet, plus where it came from.
+
+    Kept separate from parsing because a single call returns all seven
+    worksheets. Switching measure family is then a reparse of bytes already in
+    hand rather than another round trip to Tableau.
+    """
+    sheets: dict[str, str]
+    source_as_of_utc: str | None
+    retrieved_at_utc: str | None
+    origin: str                      # "live" | "cache"
+    cache_file: str | None = None
+
+    @property
+    def worksheets(self) -> tuple[str, ...]:
+        return tuple(sorted(self.sheets))
+
+
+@dataclass
 class Matrices:
     """Both matrices plus provenance.
 
@@ -345,6 +373,8 @@ class Matrices:
     origin: str                      # "live" | "cache"
     cache_file: str | None = None
     worksheets: tuple[str, ...] = ()
+    measure: str = ""
+    measures_available: tuple[dict, ...] = ()
 
     @property
     def cohorts(self) -> list[str]:
@@ -472,8 +502,53 @@ def load_cached(cfg: Config) -> tuple[dict[str, str], Path]:
     return split_multipart(newest.read_bytes()), newest
 
 
-def load_matrices(cfg: Config, prefer_live: bool | None = None) -> Matrices:
-    """Fetch T and T+, preferring live and falling back to the newest cache.
+def _row_count(text: str | None) -> int:
+    """Data rows in a worksheet CSV, header excluded."""
+    if not text:
+        return 0
+    return max(0, sum(1 for line in text.splitlines() if line.strip()) - 1)
+
+
+def discover_measures(sheets: dict[str, str], cfg: Config) -> list[dict]:
+    """Which measure families the response actually carries.
+
+    The view publishes a worksheet per family and per flag. Today only POS has
+    rows; Count and SA arrive empty. Reporting what is present, rather than a
+    hardcoded list, means a family starts working the moment Tableau begins
+    populating it, with no code change.
+    """
+    names = {name.strip(): text for name, text in sheets.items()}
+    found: list[dict] = []
+    seen: set[str] = set()
+
+    # A family is any worksheet whose name matches the template with flag "T".
+    prefix, _, suffix = cfg.sheet_template.partition("{measure}")
+    suffix = suffix.replace("{flag}", "")
+    for name in names:
+        if not (name.startswith(prefix.strip()) and name.endswith("T")):
+            continue
+        middle = name[len(prefix.strip()):].strip()
+        if not middle.endswith("T"):
+            continue
+        measure = middle[:-1].strip() or middle
+        if not measure or measure in seen:
+            continue
+        seen.add(measure)
+        t_rows = _row_count(names.get(cfg.sheet_name(measure, "T")))
+        tp_rows = _row_count(names.get(cfg.sheet_name(measure, "T+")))
+        found.append({
+            "id": measure,
+            "label": measure,
+            "t_rows": t_rows,
+            "t_plus_rows": tp_rows,
+            "available": t_rows > 0 and tp_rows > 0,
+        })
+    found.sort(key=lambda m: (not m["available"], m["id"]))
+    return found
+
+
+def fetch_extract(cfg: Config, prefer_live: bool | None = None) -> Extract:
+    """One /allData response, preferring live and falling back to the cache.
 
     `origin` is reported so the UI can show a staleness banner instead of
     passing stale numbers off as current.
@@ -484,20 +559,16 @@ def load_matrices(cfg: Config, prefer_live: bool | None = None) -> Matrices:
             with Session(cfg) as session:
                 fresh = session.freshness()
                 sheets = session.fetch_all_data(save_to=cfg.cache_dir)
-            t_cells, tp_cells = parse_matrices(sheets, cfg)
-            log.info("live fetch ok: %d T cells, %d T+ cells",
-                     len(t_cells), len(tp_cells))
-            return Matrices(
-                t=t_cells, t_plus=tp_cells,
-                source_as_of_utc=fresh["source_as_of_utc"],
-                retrieved_at_utc=fresh["retrieved_at_utc"],
-                origin="live", worksheets=tuple(sorted(sheets)))
+            log.info("live fetch ok: %d worksheets", len(sheets))
+            return Extract(sheets=sheets,
+                           source_as_of_utc=fresh["source_as_of_utc"],
+                           retrieved_at_utc=fresh["retrieved_at_utc"],
+                           origin="live")
         except (TableauError, OSError, ValueError, KeyError) as e:
             log.warning("live fetch failed (%s); falling back to cache",
                         str(e)[:200])
 
     sheets, path = load_cached(cfg)
-    t_cells, tp_cells = parse_matrices(sheets, cfg)
     # When reading a cache we know when the file was written, not when Tableau
     # last refreshed the datasource. Those are different claims, so the second
     # one is left empty rather than approximated.
@@ -506,8 +577,43 @@ def load_matrices(cfg: Config, prefer_live: bool | None = None) -> Matrices:
     # files this module wrote are known to be UTC; see _cache_sort_key.
     written = (dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc)
                  .replace(microsecond=0).isoformat())
+    return Extract(sheets=sheets, source_as_of_utc=None,
+                   retrieved_at_utc=written, origin="cache",
+                   cache_file=path.name)
+
+
+def matrices_from(extract: Extract, cfg: Config) -> Matrices:
+    """Parse one measure family out of an extract already in hand."""
+    measures = discover_measures(extract.sheets, cfg)
+    known = {m["id"]: m for m in measures}
+
+    # Skipped when worksheet names are pinned explicitly, because then the
+    # measure label is decorative and need not match a discovered family.
+    pinned = bool(cfg.sheet_t_override or cfg.sheet_t_plus_override)
+    if not pinned:
+        chosen = known.get(cfg.measure)
+        if chosen is None:
+            raise MeasureUnavailable(
+                f"unknown measure {cfg.measure!r}. This view publishes: "
+                f"{', '.join(sorted(known)) or 'none'}.")
+        if not chosen["available"]:
+            raise MeasureUnavailable(
+                f"measure {cfg.measure!r} has no data in this extract "
+                f"({cfg.sheet_t!r} has {chosen['t_rows']} rows, "
+                f"{cfg.sheet_t_plus!r} has {chosen['t_plus_rows']}). "
+                f"Tableau publishes the worksheet but has not populated it.")
+
+    t_cells, tp_cells = parse_matrices(extract.sheets, cfg)
     return Matrices(
         t=t_cells, t_plus=tp_cells,
-        source_as_of_utc=None, retrieved_at_utc=written,
-        origin="cache", cache_file=path.name,
-        worksheets=tuple(sorted(sheets)))
+        source_as_of_utc=extract.source_as_of_utc,
+        retrieved_at_utc=extract.retrieved_at_utc,
+        origin=extract.origin, cache_file=extract.cache_file,
+        worksheets=extract.worksheets,
+        measure=cfg.measure,
+        measures_available=tuple(measures))
+
+
+def load_matrices(cfg: Config, prefer_live: bool | None = None) -> Matrices:
+    """Fetch and parse in one step. Convenience for scripts and the CLI."""
+    return matrices_from(fetch_extract(cfg, prefer_live=prefer_live), cfg)
