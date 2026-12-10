@@ -287,6 +287,9 @@ function renderFilterBar() {
     any.value = '';
     any.textContent = 'All';
     sel.append(any);
+    // A partial member list has to say so, or the one value we know looks
+    // like the whole dimension.
+    if (spec.values_complete === false) wrap.classList.add('partial');
 
     // `entries` carries the probe result per value. Values known to have no
     // cohort history are kept in the list but labelled and disabled, the same
@@ -308,11 +311,15 @@ function renderFilterBar() {
       }
       sel.append(opt);
     }
-    sel.title = spec.probed
+    const partialNote = spec.values_complete === false
+      ? ' Known members only: Tableau will not list this dimension over REST, '
+        + 'so the list may be incomplete.'
+      : '';
+    sel.title = (spec.probed
       ? `${spec.help} ${withData} of ${entries.length} have cohort history `
         + `(checked ${(spec.probed_at || '').slice(0, 10)}).`
       : `${spec.help} Not yet checked for which values hold data; run `
-        + `"python run.py --probe-filters".`;
+        + `"python run.py --probe-filters".`) + partialNote;
     sel.value = state.filters[spec.id] || '';
 
     sel.addEventListener('change', () => {

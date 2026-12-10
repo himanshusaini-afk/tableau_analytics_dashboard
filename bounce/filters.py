@@ -56,11 +56,21 @@ _NOT_REAL_VALUES = {"", "All", "*", "Null", "null", "(All)", "Grand Total"}
 
 @dataclass(frozen=True)
 class FilterDef:
-    """A filter proven to reach the matrix, and where to find its values."""
+    """A filter proven to reach the matrix, and where to find its values.
+
+    Values come from a sibling view that happens to display the dimension, or
+    from `fixed_values` where no such view exists. Tableau offers no way to
+    list a filter's domain over REST without VizQL Data Service, which this
+    token is denied, so there is no third option.
+    """
     id: str                 # the vf_ field name, exactly as Tableau wants it
     label: str              # what the UI calls it
-    source_view: str        # a sibling view that lists the members
-    source_column: str      # the column in that view holding the members
+    source_view: str = ""   # a sibling view that lists the members
+    source_column: str = ""  # the column in that view holding the members
+    fixed_values: tuple[str, ...] = ()   # when no view exposes the dimension
+    # False when the member list is known to be incomplete, so the UI can say
+    # so rather than implying the dimension has only these members.
+    values_complete: bool = True
     help: str = ""
 
     @property
@@ -77,8 +87,8 @@ FILTERS: tuple[FilterDef, ...] = (
         label="Zone",
         source_view="5b9bd973-f47c-4051-a221-599639a46b45",
         source_column="Zone Modified",
-        help="Geographic zone. Verified to re-cut the matrix: the grid keeps "
-             "its 19x20 shape and every rate changes.",
+        help="Geographic zone. Re-cuts the matrix without changing its shape: "
+             "all four zones return the full 19x20 grid with different rates.",
     ),
     FilterDef(
         id="Partner Name",
@@ -86,9 +96,65 @@ FILTERS: tuple[FilterDef, ...] = (
         source_view="a3c04cdd-eed8-45e0-84fc-c7f1da84034e",
         source_column="Partner Name",
         help="Origination partner. The saved view is Samsung Mobility, so "
-             "that selection reproduces the unfiltered numbers. Many partners "
-             "have no cohort history and will return nothing.",
+             "that selection reproduces the unfiltered numbers. Seven of the "
+             "74 partners have no cohort history at all.",
     ),
+    FilterDef(
+        id="DPD Bucket",
+        label="DPD bucket",
+        source_view="7c901251-52e9-49e6-ae79-bdb2d62e339d",
+        source_column="DPD Bucket",
+        help="Days past due at the time of observation. Narrows the matrix to "
+             "accounts in that bucket, so both the shape and the rates change.",
+    ),
+    FilterDef(
+        id="MOB Band",
+        label="MOB band",
+        # No view in this workbook displays the band, so members were found by
+        # probing. 1-3 returns 57 rows, 4-6 returns 48, 7-12 returns 69.
+        # 7-9 and 10-12 return nothing, so the third band really is 7-12.
+        fixed_values=("1-3", "4-6", "7-12"),
+        values_complete=True,
+        help="Groups of loan ages. Restricts which MOB columns are populated, "
+             "so the grid narrows rather than being re-rated.",
+    ),
+    FilterDef(
+        id="Bureau Score Band",
+        label="Bureau band",
+        fixed_values=("NTC",),
+        values_complete=False,
+        help="Credit bureau score band. NTC (new to credit) is [redacted] of the "
+             "[redacted] book and bounces materially worse: [redacted] against "
+             "[redacted] at 04-2025 MOB 1.",
+    ),
+    FilterDef(
+        id="DP Band",
+        label="Down payment",
+        fixed_values=("0%",),
+        values_complete=False,
+        help="Down payment band. The 0% band is [redacted] of the book and "
+             "bounces better than average, [redacted] against [redacted] at "
+             "04-2025 MOB 1.",
+    ),
+)
+
+# Live on the matrix, but Tableau will not list a filter's domain over REST
+# without VizQL Data Service, and this token is denied that. Probing plausible
+# member names found nothing for these six, so they are not offered: a filter
+# whose values you cannot name is not usable. Read the members off the
+# dashboard's own filter shelf in a browser and add them as fixed_values.
+LIVE_BUT_UNKNOWN_VALUES = (
+    "CPV Flag", "Record Type", "Program Type", "Sourcing Program",
+    "Bureau Profile", "Customer Segment",
+)
+
+# Accepted by the server and then silently dropped on this matrix. Confirmed
+# by giving each an unmatchable value and getting the full 210 rows back.
+# Do not offer these; they would appear to work and change nothing.
+NOT_WIRED_TO_MATRIX = (
+    "Select View", "Cohort", "Product Type", "State", "Loan Tenor",
+    "Loan Category", "NACH Status", "Restructure Flag", "Employment Type",
+    "Bounce Flag", "MOB", "Region",
 )
 
 FILTERS_BY_ID = {f.id: f for f in FILTERS}

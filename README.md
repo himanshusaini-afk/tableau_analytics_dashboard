@@ -51,44 +51,65 @@ same name silently invalidates the old one.
 
 ## Dimension filters
 
-Two filters reach the matrices and are offered in the page header. Both are
-applied by Tableau server-side, so each change is a fetch:
+The dashboard's filter shelf carries 21 filters. Only some are wired to the
+cohort matrix worksheets; the rest are accepted by the server and silently
+dropped. Every one was tested by giving it a value that cannot match: if the
+filter is live the matrix comes back empty, if it is dropped the full 210 rows
+come back untouched.
 
-| Filter | Values | Effect |
+**Live and offered** (6):
+
+| Filter | Members | Effect |
 |---|---|---|
-| `Zone` | East, North, South, West | same 19x20 grid, every rate re-cut |
-| `Partner Name` | 74 partners | grid shrinks to that partner's history |
+| `Zone` | East, North, South, West | re-rates the full 19x20 grid |
+| `Partner Name` | 74, of which 67 have history | narrows to that partner |
+| `DPD Bucket` | 8 buckets | narrows to accounts in that bucket |
+| `MOB Band` | 1-3, 4-6, 7-12 | narrows which MOB columns populate |
+| `Bureau Score Band` | `NTC` known | NTC is [redacted] and bounces [redacted] vs [redacted] |
+| `DP Band` | `0%` known | the 0% band is [redacted] and bounces [redacted] |
 
-They combine. Verified against the live server, outstanding POS by zone:
-East [redacted], North [redacted], South [redacted], West [redacted]; and
-`Zone=North` + `Partner Name=Vivo` gives [redacted].
+**Live but not offered** (6). Tableau will not list a filter's domain over
+REST without VizQL Data Service, which this token is denied, and probing
+plausible member names found nothing. A filter whose values cannot be named is
+not usable, so these are left out rather than shipped broken. Read the members
+off the dashboard's filter shelf in a browser and add them as `fixed_values`
+in `bounce/filters.py`:
 
-The anomaly scan re-runs per slice, which is the point of having the filter at
-all: unfiltered the rule flags 17 cells, `Zone=North` flags 16 and
-`Zone=South` flags 20. The problem is not evenly spread.
+`CPV Flag`, `Record Type`, `Program Type`, `Sourcing Program`,
+`Bureau Profile`, `Customer Segment`
 
-Anything the server will not honour is dropped rather than displayed as
-working, so `?Cohort=01-2026` returns the unfiltered matrix with
-`meta.filters` empty instead of pretending. Partners with no cohort history
-return HTTP 404 saying the slice is empty, rather than a misleading
-zero-filled grid.
+**Dropped by the workbook** (12). These change nothing on this matrix
+whatever value is passed, so offering them would be a lie:
 
-Partner membership and cohort history are different things, and the dimension
-has far more of the former. `--probe-filters` tests each value once and caches
-the row count in `cache/filter_viability.json`; the dropdown then labels and
-disables the empty ones. Values that have never been probed are offered
-without a claim either way, so the dashboard works before the probe has run
-and simply gets more informative after it.
+`Select View`, `Cohort`, `Product Type`, `State`, `Loan Tenor`,
+`Loan Category`, `NACH Status`, `Restructure Flag`, `Employment Type`, and
+`Bounce Flag`, `MOB`, `Region` which are not on the shelf at all.
+
+`Select View` being dropped is worth noting: it is the POS / Sanction Amount /
+Count radio, so the Count and SA measure families cannot be populated this
+way. All four spellings were tried.
+
+Filters combine, and the anomaly scan re-runs per slice, which is the point of
+having them: the rule flags 17 cells unfiltered, 12 for East, 16 for North, 18
+for West, 20 for South, and 19 for NTC. The deterioration is not evenly
+spread.
+
+Anything the server will not honour is dropped rather than echoed back as
+applied, so `?Cohort=01-2026` returns the unfiltered matrix with
+`meta.filters` empty instead of pretending. Slices with no cohort history
+return HTTP 404 saying so.
+
+Partner membership and cohort history are different things.
+`--probe-filters` tests each value once and caches the row count in
+`cache/filter_viability.json`; the dropdown then labels and disables the empty
+ones. Filters whose member list is known to be incomplete are marked with an
+asterisk in the UI.
 
 Each slice is a separate Tableau render of several seconds. The server caches
 one extract and one payload per slice, and `--warm` pre-builds the four zones
-at startup so the first selection does not stall. Partners are not pre-warmed:
-there are 74 of them and warming slices nobody may open is not worth the
-minutes.
-
-Filtering needs a live connection. The local cache holds only the unfiltered
-extract, and serving it for a filtered request would present one zone's
-numbers as the whole portfolio, so `--offline` with filters is refused.
+at startup. Filtering needs a live connection: the cache holds only the
+unfiltered portfolio, and serving it for a filtered request would present one
+slice as the whole book.
 
 ## Measure families
 

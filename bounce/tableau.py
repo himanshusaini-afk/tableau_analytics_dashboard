@@ -331,9 +331,17 @@ class Session:
         return split_multipart(body)
 
     def fetch_filter_members(self, spec) -> list[str]:
-        """Distinct members of a filter's dimension, from its source view."""
+        """Members of a filter's dimension.
+
+        From a sibling view that displays it, or from the hardcoded list where
+        no such view exists. Tableau cannot report a filter's domain over REST
+        without VizQL Data Service, and this token is denied that.
+        """
+        if not spec.source_view:
+            return list(spec.fixed_values)
         sheets = self.fetch_all_data(view_id=spec.source_view)
-        return members_from_sheets(sheets, spec.source_column)
+        found = members_from_sheets(sheets, spec.source_column)
+        return found or list(spec.fixed_values)
 
 
 # -------------------------------------------------------------------- parse

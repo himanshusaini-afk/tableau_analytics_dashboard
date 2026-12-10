@@ -126,6 +126,7 @@ class PayloadStore:
                     "id": spec.id,
                     "label": spec.label,
                     "help": spec.help,
+                    "values_complete": spec.values_complete,
                     "values": self._members[spec.id],
                 })
             return {"filters": annotate(out, viability.load(self.cfg))}
