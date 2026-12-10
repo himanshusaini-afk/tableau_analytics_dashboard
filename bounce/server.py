@@ -24,7 +24,9 @@ from urllib.parse import parse_qs, urlparse
 
 from .analysis import build_payload
 from .config import Config
+from . import viability
 from .filters import FILTERS, FILTERS_BY_ID, signature
+from .viability import annotate
 from .tableau import (FilterYieldsNoData, MeasureUnavailable, NoDataAvailable,
                       Session, TableauError, fetch_extract, matrices_from)
 
@@ -126,7 +128,27 @@ class PayloadStore:
                     "help": spec.help,
                     "values": self._members[spec.id],
                 })
-            return {"filters": out}
+            return {"filters": annotate(out, viability.load(self.cfg))}
+
+    def members(self, prefer_live: bool | None = None) -> dict[str, list[str]]:
+        """Candidate values per filter, for the viability probe."""
+        self.filter_options(prefer_live=prefer_live)
+        return dict(self._members)
+
+    def warm(self, slices: list[dict[str, str]]) -> None:
+        """Pre-build payloads so the first click on a filter is instant.
+
+        Each filtered slice is a separate Tableau render of several seconds,
+        so without this the UI stalls on every selection. Failures are logged
+        and skipped: a slice with no history is an ordinary outcome and must
+        not stop the rest.
+        """
+        for selected in slices:
+            try:
+                self.get(selected=selected)
+            except (TableauError, NoDataAvailable) as e:
+                log.info("warm %s skipped: %s",
+                         signature(selected), str(e)[:100])
 
     def health(self) -> dict:
         newest = max((t for t, _ in self._extracts.values()), default=0.0)

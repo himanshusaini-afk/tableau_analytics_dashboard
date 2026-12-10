@@ -758,22 +758,12 @@ td.muted { color: var(--ink-faint); }
    and the unit stays static text so the tile reads correctly the moment the
    animation is skipped. The markup is only emitted when @property is
    supported; otherwise the number is plain text. */
-@property --n {
-  syntax: '<integer>';
-  initial-value: 0;
-  inherits: false;
-}
-.stat .v.count { counter-reset: n var(--n); }
-.stat .v.count::before { content: counter(n); }
-@media (prefers-reduced-motion: no-preference) {
-  .stat .v.count {
-    animation: tick var(--t-slow) var(--e-out) both;
-  }
-}
-@keyframes tick {
-  from { --n: 0; }
-  to { --n: var(--to); }
-}
+/* The count-up is driven from script, writing real text into the tile, so no
+   rule here is load-bearing for the number itself. The previous CSS-counter
+   version put the digits inside @keyframes, where `animation-fill-mode: both`
+   pinned them to the `from` state (0) whenever the animation was not
+   progressing -- a throttled tab, printing, headless capture. A still number
+   is fine; a wrong one is not. See statValue() in app.js. */
 
 @media (max-width: 760px) {
   .topbar, .tabs, main { padding-left: 14px; padding-right: 14px; }

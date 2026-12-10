@@ -282,18 +282,37 @@ function renderFilterBar() {
     caption.textContent = spec.label;
     const sel = document.createElement('select');
     sel.dataset.field = spec.id;
-    sel.title = spec.help;
 
     const any = document.createElement('option');
     any.value = '';
     any.textContent = 'All';
     sel.append(any);
-    for (const value of spec.values) {
+
+    // `entries` carries the probe result per value. Values known to have no
+    // cohort history are kept in the list but labelled and disabled, the same
+    // way an unpopulated measure family is: hiding them would make the
+    // dimension look smaller than it is, and offering them silently means
+    // most selections land on "no data".
+    const entries = spec.entries
+      || spec.values.map((v) => ({ value: v, available: null, rows: null }));
+    let withData = 0;
+    for (const entry of entries) {
       const opt = document.createElement('option');
-      opt.value = value;
-      opt.textContent = value;
+      opt.value = entry.value;
+      if (entry.available === false) {
+        opt.textContent = `${entry.value} (no data)`;
+        opt.disabled = true;
+      } else {
+        opt.textContent = entry.value;
+        withData += 1;
+      }
       sel.append(opt);
     }
+    sel.title = spec.probed
+      ? `${spec.help} ${withData} of ${entries.length} have cohort history `
+        + `(checked ${(spec.probed_at || '').slice(0, 10)}).`
+      : `${spec.help} Not yet checked for which values hold data; run `
+        + `"python run.py --probe-filters".`;
     sel.value = state.filters[spec.id] || '';
 
     sel.addEventListener('change', () => {
@@ -1371,26 +1390,46 @@ function renderSpreadTable(rows) {
     `</tr></thead><tbody>${body}</tbody></table>`;
 }
 
-// A CSS counter needs @property to interpolate; without it `--n` stays an
-// unparsed string and the counter would render nothing. Detected rather than
-// assumed, so the fallback is a correct number rather than a blank tile.
-const CAN_COUNT = typeof CSS !== 'undefined'
-               && typeof CSS.registerProperty === 'function';
-
 /**
- * A stat tile value, counting up from zero where that is possible.
+ * A stat tile value. Always real text; the count-up is decoration.
  *
- * Only a leading whole number animates. Anything else -- a verdict word, an
- * em dash, a decimal -- is rendered as plain text, and the unit is always
- * static so the tile is readable the instant the animation is skipped.
+ * This used to animate with a CSS counter driven by an `@property` custom
+ * property. That put the number inside the keyframes, and with
+ * `animation-fill-mode: both` the `from` state wins whenever the animation is
+ * sitting at its start, so any condition that stopped the animation
+ * progressing left the tile reading 0 for a figure that was really 209. A
+ * throttled background tab, printing, and headless capture all do that.
+ *
+ * The digits are now DOM text, which is correct before, during and after the
+ * animation, and can also be selected and copied -- which matters on a page
+ * whose whole purpose is figures people paste into decks.
  */
 function statValue(v) {
-  const parts = /^(\d+)(\D*)$/.exec(String(v));
-  if (!parts || !CAN_COUNT || !motionOK()) {
-    return `<div class="v">${esc(v)}</div>`;
+  const text = String(v);
+  const parts = /^(\d+)(\D*)$/.exec(text);
+  const animate = Boolean(parts) && motionOK() && Number(parts[1]) > 0;
+  return `<div class="v"${animate ? ` data-to="${parts[1]}"` : ''}>`
+       + `${esc(text)}</div>`;
+}
+
+/** Run the count-up on tiles that asked for it, writing real text. */
+function animateStats(host) {
+  if (!motionOK()) return;
+  for (const node of host.querySelectorAll('.v[data-to]')) {
+    const target = Number(node.dataset.to);
+    const suffix = node.textContent.slice(String(target).length);
+    const started = performance.now();
+    const ms = 650;
+    const step = (now) => {
+      const t = Math.min(1, (now - started) / ms);
+      // easeOutCubic, so it decelerates into the real value
+      const eased = 1 - Math.pow(1 - t, 3);
+      node.textContent = `${Math.round(target * eased)}${suffix}`;
+      if (t < 1) requestAnimationFrame(step);
+      else node.textContent = `${target}${suffix}`;   // land exactly
+    };
+    requestAnimationFrame(step);
   }
-  return `<div class="v count" style="--to:${parts[1]}">` +
-         `<span class="unit">${esc(parts[2])}</span></div>`;
 }
 
 // ------------------------------------------------------------- explanation
@@ -1427,6 +1466,7 @@ function renderExplain() {
     statValue(v) + `<div class="n">${esc(note)}</div></div>`
   ).join('');
   host.append(strip);
+  animateStats(strip);
 
   // verdict chips + table
   const vcard = document.createElement('div');

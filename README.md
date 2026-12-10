@@ -23,8 +23,15 @@ python run.py                       # live Tableau, falling back to cache
 python run.py --offline             # cached extract only, no network
 python run.py --port 9000 --host 0.0.0.0
 python run.py --measure POS         # measure family to open with
+python run.py --warm                # pre-build the zone slices at startup
+python run.py --probe-filters       # record which filter values hold data
 python run.py --export payload.json # build the payload and exit
 ```
+
+Run `--probe-filters` once after setup. It tests each filter value with a
+single request and caches the row count, so the dropdowns can label the values
+with no cohort history instead of letting most selections land on "no data".
+It takes a few minutes and the result is reused by every later run.
 
 Python 3.11 or newer. **No third-party packages**, no build step, no CDN. The
 front end is hand-written HTML, CSS and SVG, so the page works on a machine
@@ -62,9 +69,22 @@ all: unfiltered the rule flags 17 cells, `Zone=North` flags 16 and
 
 Anything the server will not honour is dropped rather than displayed as
 working, so `?Cohort=01-2026` returns the unfiltered matrix with
-`meta.filters` empty instead of pretending. Many partners have no cohort
-history; those return HTTP 404 with a message saying the slice is empty rather
-than a misleading zero-filled grid.
+`meta.filters` empty instead of pretending. Partners with no cohort history
+return HTTP 404 saying the slice is empty, rather than a misleading
+zero-filled grid.
+
+Partner membership and cohort history are different things, and the dimension
+has far more of the former. `--probe-filters` tests each value once and caches
+the row count in `cache/filter_viability.json`; the dropdown then labels and
+disables the empty ones. Values that have never been probed are offered
+without a claim either way, so the dashboard works before the probe has run
+and simply gets more informative after it.
+
+Each slice is a separate Tableau render of several seconds. The server caches
+one extract and one payload per slice, and `--warm` pre-builds the four zones
+at startup so the first selection does not stall. Partners are not pre-warmed:
+there are 74 of them and warming slices nobody may open is not worth the
+minutes.
 
 Filtering needs a live connection. The local cache holds only the unfiltered
 extract, and serving it for a filtered request would present one zone's
