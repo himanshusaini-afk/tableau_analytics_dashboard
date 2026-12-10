@@ -472,6 +472,7 @@ def build_payload(matrices: Matrices, cfg: Config) -> dict:
             "worksheets": list(matrices.worksheets),
             "measure": matrices.measure or cfg.measure,
             "measures": [dict(m) for m in matrices.measures_available],
+            "filters": dict(matrices.filters or {}),
             "scope": cfg.scope(),
             "rule": cfg.rule_settings(),
             "focus_mob": focus_mob,
@@ -528,6 +529,32 @@ def _default_focus_mob(spread: dict[Key, float], mobs: list[int]) -> int:
     return best[0] if best[1] else mobs[0]
 
 
+def _scope_caveat(cfg: Config) -> str:
+    """What slice of the book these numbers describe.
+
+    Only Zone and Partner Name reach the matrix; Cohort, MOB, Bounce Flag,
+    Select View, NACH Status, State and Region are accepted by the server and
+    then dropped. So the measure and the remaining filters really are fixed at
+    whatever the view was saved with, and saying otherwise would overstate
+    what the reader is looking at.
+    """
+    selected = cfg.filters
+    if selected:
+        applied = ", ".join(f"{k} = {v}" for k, v in selected.items())
+        return (f"Filtered slice: {applied}. Tableau applied this "
+                f"server-side, so every number here describes that slice "
+                f"only, not the whole portfolio. Measure {cfg.mode_label}; "
+                f"Bounce Flag, NACH Status and Select View remain fixed at "
+                f"the saved view state because those filters do not reach "
+                f"this matrix.")
+    return (f"Unfiltered: the saved view state, which is partner "
+            f"{cfg.partner_label}, measure {cfg.mode_label}, everything else "
+            f"unrestricted. Zone and Partner can be re-cut from the header. "
+            f"Bounce Flag, NACH Status, Select View, State, Region, Cohort "
+            f"and MOB are accepted by the server and then silently dropped "
+            f"on this matrix, so they are not offered.")
+
+
 def _caveats(cfg: Config, totals: dict, matrices: Matrices) -> list[str]:
     assessed, planned = totals["assessed"], totals["planned"]
     return [
@@ -542,11 +569,7 @@ def _caveats(cfg: Config, totals: dict, matrices: Matrices) -> list[str]:
         "improvement and neither enters the statistics.",
         "All timestamps are UTC. The source label tracks the Tableau "
         "datasource update time; reading it as IST is a 5.5 hour error.",
-        f"Every number is the saved view state: partner "
-        f"{cfg.partner_label}, mode {cfg.mode_label}, all other filters All. "
-        f"Tableau's vf_ parameters do not reach this dashboard's inner "
-        f"worksheets, so the dashboard cannot slice by partner, state or "
-        f"programme.",
+        _scope_caveat(cfg),
         "The number of cohorts shrinks as loan age grows, so a high-MOB "
         "column describes old vintages only.",
         "The T+1 worksheet carries no POS base of its own. Its denominator is "

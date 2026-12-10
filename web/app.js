@@ -97,6 +97,24 @@ function inlineFmt(s) {
 
 const el = (id) => document.getElementById(id);
 
+// ------------------------------------------------------------------- motion
+// Read live rather than cached: a reader can change the OS setting while the
+// page is open, and this page stays open all day.
+const REDUCE_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)');
+const motionOK = () => !REDUCE_MOTION.matches;
+
+/**
+ * Apply a DOM update inside a view transition where one is available.
+ *
+ * Same-document view transitions are Baseline, but this stays a progressive
+ * enhancement: without support, or with reduced motion asked for, the update
+ * simply applies in place, which is what the page did before.
+ */
+function withTransition(update) {
+  if (!document.startViewTransition || !motionOK()) return update();
+  return document.startViewTransition(update);
+}
+
 // ------------------------------------------------------------------- state
 const state = {
   data: null,
@@ -107,6 +125,8 @@ const state = {
   mob: null,
   measure: null,          // null = whatever the server opens with
   chartLabels: 'gap',     // gap | resolved | both | none
+  filters: {},            // field -> value; empty means unrestricted
+  filterOptions: null,    // from /api/filters, fetched once
 };
 
 // ------------------------------------------------------------------ tooltip
@@ -127,21 +147,35 @@ function showTooltip(html, ev) {
 function hideTooltip() { tooltip.hidden = true; }
 
 // --------------------------------------------------------------- data load
+/** Measure family and dimension filters, as query parameters. */
+function buildQuery() {
+  const params = new URLSearchParams();
+  if (state.measure) params.set('measure', state.measure);
+  for (const [field, value] of Object.entries(state.filters)) {
+    if (value) params.set(field, value);
+  }
+  const q = params.toString();
+  return q ? `?${q}` : '';
+}
+
 async function load(force) {
   const btn = el('btn-refresh');
   btn.disabled = true;
   btn.textContent = force ? 'Fetching\u2026' : 'Loading\u2026';
-  const query = state.measure ? `?measure=${encodeURIComponent(state.measure)}`
-                              : '';
+  // Only on the very first load. A refresh still has valid numbers on screen.
+  if (!state.data) renderSkeleton();
   try {
     const res = await fetch(
-      (force ? '/api/refresh' : '/api/dashboard') + query,
+      (force ? '/api/refresh' : '/api/dashboard') + buildQuery(),
       { method: force ? 'POST' : 'GET' });
     const body = await res.json();
     if (!res.ok) throw new Error(body.hint ? `${body.error} ${body.hint}`
                                            : body.error || res.statusText);
     state.data = body;
     state.measure = body.meta.measure;
+    // Trust the server's echo rather than the local selection: it has dropped
+    // anything it would not honour, so the controls show what was applied.
+    state.filters = { ...(body.meta.filters || {}) };
     // A different measure family can expose a different set of loan ages, so
     // a remembered MOB may no longer exist.
     if (state.mob === null || !body.mobs.includes(state.mob)) {
@@ -153,6 +187,15 @@ async function load(force) {
     setBanner(`Could not load data. ${e.message}`, true);
     el('badge-origin').textContent = 'error';
     el('badge-origin').className = 'badge error';
+    // A placeholder that keeps sweeping after a failure reads as "still
+    // working", so it has to come to rest.
+    if (!state.data) {
+      el('heatmaps').innerHTML = '<div class="card"><div class="loading">' +
+        'No matrix to show. Fix the error above, then press Refresh.' +
+        '</div></div>';
+      el('charts').innerHTML = '';
+      el('explain').innerHTML = '';
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = 'Refresh';
@@ -196,12 +239,85 @@ function renderHeader() {
     : `cached extract written ${m.retrieved_at_utc || '?'}`;
 
   renderMeasureSelect();
+  renderFilterBar();
 
   if (m.origin === 'cache') {
     setBanner(`Live Tableau fetch unavailable, so these are the numbers from ` +
               `the cached extract ${m.cache_file}. The datasource may have ` +
               `refreshed since. Press Refresh to retry.`);
   }
+}
+
+/**
+ * Dimension filters, one dropdown per field Tableau will actually honour.
+ *
+ * Only Zone and Partner reach this matrix. Cohort, MOB, Bounce Flag, Select
+ * View, NACH Status, State and Region are accepted by the server and then
+ * silently dropped, so offering them would be a lie. See bounce/filters.py.
+ *
+ * Filtering happens on the Tableau server, so each change is a fetch. The
+ * previous numbers are cleared rather than left under a new label.
+ */
+function renderFilterBar() {
+  const bar = el('filter-bar');
+  const options = state.filterOptions;
+  if (!options) { loadFilterOptions(); return; }
+
+  const usable = options.filter((f) => f.values.length);
+  if (!usable.length) { bar.innerHTML = ''; return; }
+  if (bar.dataset.built === String(usable.length)) {
+    for (const spec of usable) {
+      const sel = bar.querySelector(`select[data-field="${CSS.escape(spec.id)}"]`);
+      if (sel) sel.value = state.filters[spec.id] || '';
+    }
+    return;
+  }
+
+  bar.innerHTML = '';
+  bar.dataset.built = String(usable.length);
+  for (const spec of usable) {
+    const wrap = document.createElement('label');
+    wrap.className = 'hm-ctl';
+    const caption = document.createElement('span');
+    caption.textContent = spec.label;
+    const sel = document.createElement('select');
+    sel.dataset.field = spec.id;
+    sel.title = spec.help;
+
+    const any = document.createElement('option');
+    any.value = '';
+    any.textContent = 'All';
+    sel.append(any);
+    for (const value of spec.values) {
+      const opt = document.createElement('option');
+      opt.value = value;
+      opt.textContent = value;
+      sel.append(opt);
+    }
+    sel.value = state.filters[spec.id] || '';
+
+    sel.addEventListener('change', () => {
+      if (sel.value) state.filters[spec.id] = sel.value;
+      else delete state.filters[spec.id];
+      state.data = null;
+      delete el('heatmaps').dataset.painted;
+      load(false);
+    });
+    wrap.append(caption, sel);
+    bar.append(wrap);
+  }
+}
+
+async function loadFilterOptions() {
+  if (state.filterOptions) return;
+  try {
+    const res = await fetch('/api/filters');
+    const body = await res.json();
+    state.filterOptions = res.ok ? (body.filters || []) : [];
+  } catch {
+    state.filterOptions = [];
+  }
+  if (state.data) renderFilterBar();
 }
 
 /**
@@ -237,6 +353,11 @@ function renderMeasureSelect() {
     sel.dataset.wired = '1';
     sel.addEventListener('change', () => {
       state.measure = sel.value;
+      // The numbers on screen belong to the family being left behind, so they
+      // are cleared rather than left sitting under a new label. That is a
+      // correctness point as much as a visual one.
+      state.data = null;
+      delete el('heatmaps').dataset.painted;
       load(false);
     });
   }
@@ -245,31 +366,50 @@ function renderMeasureSelect() {
 function renderControls() {
   if (!el('matrix-controls').dataset.wired) {
     el('matrix-controls').dataset.wired = '1';
+    // The shared scale is the only one of the three that changes what colour a
+    // number gets, so it is the only one that rebuilds anything. Wrapped in a
+    // view transition, the browser cross-fades the old colours into the new.
     el('chk-shared').addEventListener('change', (e) => {
-      state.sharedScale = e.target.checked; renderHeatmaps();
+      state.sharedScale = e.target.checked;
+      withTransition(recolourScale);
     });
+    // These two change what is drawn over a cell, not the cell's value, and
+    // both layers are already in the DOM. A class flip is enough.
     el('chk-rings').addEventListener('change', (e) => {
-      state.showRings = e.target.checked; renderHeatmaps();
+      state.showRings = e.target.checked; applyGridFlags();
     });
     el('chk-values').addEventListener('change', (e) => {
-      state.showValues = e.target.checked; renderHeatmaps();
+      state.showValues = e.target.checked; applyGridFlags();
     });
   }
   renderScaleHelp();
+  renderMobSelect();
+}
 
-  const mobSel = el('sel-mob');
-  if (!mobSel.options.length) {
-    for (const mob of state.data.mobs) {
-      const rows = state.data.series.by_mob[String(mob)] || [];
-      const opt = document.createElement('option');
-      opt.value = String(mob);
-      opt.textContent = `MOB ${mob} \u2014 ${rows.length} paired cohorts`;
-      opt.disabled = rows.length < 2;
-      mobSel.append(opt);
-    }
-    mobSel.value = String(state.mob);
-    mobSel.addEventListener('change', () => {
-      state.mob = Number(mobSel.value); renderTrends();
+/**
+ * Loan-age selector, rebuilt on every load.
+ *
+ * A measure family can expose a different set of loan ages, so the list has to
+ * follow the payload. Building it once from whichever family happened to load
+ * first leaves a stale list behind after a measure switch.
+ */
+function renderMobSelect() {
+  const sel = el('sel-mob');
+  sel.innerHTML = '';
+  for (const mob of state.data.mobs) {
+    const rows = state.data.series.by_mob[String(mob)] || [];
+    const opt = document.createElement('option');
+    opt.value = String(mob);
+    opt.textContent = `MOB ${mob} \u2014 ${rows.length} paired cohorts`;
+    opt.disabled = rows.length < 2;
+    sel.append(opt);
+  }
+  sel.value = String(state.mob);
+
+  if (!sel.dataset.wired) {
+    sel.dataset.wired = '1';
+    sel.addEventListener('change', () => {
+      state.mob = Number(sel.value); renderTrends();
     });
   }
 }
@@ -286,29 +426,134 @@ function renderScaleHelp() {
       + 'internal structure, misleading for comparing them.';
 }
 
-function renderHeatmaps() {
+/**
+ * Domain and caption for the T and T+1 panels under the current scale mode.
+ *
+ * Shared by the full render and by the scale toggle, so the two paths cannot
+ * drift into disagreeing about what the colours mean.
+ */
+function scaledPanels() {
   const d = state.data;
+  const shared = d.grids.t.shared_domain;
+  return [
+    {
+      metric: 't',
+      domain: state.sharedScale ? shared : d.grids.t.domain,
+      note: state.sharedScale
+        ? 'Colour domain shared with T+1.'
+        : 'Colour domain fitted to T alone, so it is not comparable with T+1.',
+    },
+    {
+      metric: 't_plus',
+      domain: state.sharedScale ? shared : d.grids.t_plus.domain,
+      note: state.sharedScale
+        ? 'Colour domain shared with T.'
+        : 'Colour domain fitted to T+1 alone, so it is not comparable with T.',
+    },
+  ];
+}
+
+function renderHeatmaps() {
   const host = el('heatmaps');
+  const firstPaint = !host.dataset.painted;
   host.innerHTML = '';
   renderScaleHelp();
 
-  const shared = d.grids.t.shared_domain;
-  const tDomain = state.sharedScale ? shared : d.grids.t.domain;
-  const tpDomain = state.sharedScale ? shared : d.grids.t_plus.domain;
-
-  host.append(heatmapCard({
-    metric: 't', domain: tDomain,
-    note: state.sharedScale
-      ? 'Colour domain shared with T+1.'
-      : 'Colour domain fitted to T alone, so it is not comparable with T+1.',
-  }));
-  host.append(heatmapCard({
-    metric: 't_plus', domain: tpDomain,
-    note: state.sharedScale
-      ? 'Colour domain shared with T.'
-      : 'Colour domain fitted to T+1 alone, so it is not comparable with T.',
-  }));
+  for (const panel of scaledPanels()) host.append(heatmapCard(panel));
   host.append(buildOverlayCard());
+
+  host.dataset.painted = '1';
+  if (firstPaint) revealOnce(host);
+}
+
+/**
+ * Rebuild only the panels a colour-scale change actually affects.
+ *
+ * The overlay panel is fitted to its own metric and the shared scale does not
+ * touch it, so recolouring all three would churn the largest grid on the page
+ * to produce no visible change.
+ */
+function recolourScale() {
+  renderScaleHelp();
+  for (const panel of scaledPanels()) {
+    const old = document.querySelector(`.card[data-metric="${panel.metric}"]`);
+    if (old) old.replaceWith(heatmapCard(panel));
+  }
+}
+
+/** Reflect the view toggles onto one grid, or onto all of them. */
+function applyGridFlags(scope) {
+  const grids = scope ? [scope]
+                      : Array.from(document.querySelectorAll('.hm-grid'));
+  for (const g of grids) {
+    g.classList.toggle('show-values', state.showValues);
+    g.classList.toggle('show-rings', state.showRings);
+  }
+}
+
+/**
+ * Placeholder matrix for the first load.
+ *
+ * A live Tableau fetch takes seconds and the page used to spend them showing
+ * an empty page, so the matrix arrived at an unpredictable size with no warning
+ * that anything was coming. Drawn at the shape the payload is expected to have
+ * so the real grid lands in roughly the same box; it is a placeholder, so being
+ * a cohort out matters far less than the layout holding still.
+ *
+ * Deliberately not used for Refresh: a refresh returns the same measure, so
+ * replacing readable numbers with a placeholder would lose information the
+ * reader already has.
+ */
+function renderSkeleton(cohorts = 19, mobs = 20) {
+  const host = el('heatmaps');
+  host.innerHTML = '';
+  for (let panel = 0; panel < 3; panel += 1) {
+    const card = document.createElement('div');
+    card.className = panel === 2 ? 'card wide skeleton-card'
+                                 : 'card skeleton-card';
+    card.innerHTML = '<div class="hm-head"><div>' +
+      '<div class="sk-line"></div><div class="sk-line sk-sub"></div>' +
+      '</div></div>';
+
+    const grid = document.createElement('div');
+    grid.className = 'hm-grid';
+    grid.style.setProperty('--cols', String(mobs));
+    grid.style.gridTemplateColumns =
+      `var(--label-w) repeat(${mobs}, minmax(0, 1fr))`;
+    const stride = mobs + 1;
+    for (let i = 0; i < (cohorts + 1) * stride; i += 1) {
+      const node = document.createElement('div');
+      // The label gutter and header row stay empty, so the placeholder reads
+      // as a matrix rather than a rectangle of noise.
+      node.className = (i < stride || i % stride === 0) ? 'corner'
+                                                        : 'cell skeleton';
+      grid.append(node);
+    }
+    card.append(grid);
+    host.append(card);
+  }
+  el('charts').innerHTML = '<div class="loading">building the trend charts…</div>';
+  el('explain').innerHTML = '<div class="loading">assembling the analysis…</div>';
+}
+
+/**
+ * Run the staggered reveal once, on mount.
+ *
+ * The class sits on the host, not the cells, so a card rebuilt later inherits
+ * nothing and appears without replaying the unfurl. It is dropped when the
+ * last cell lands so the browser can release the layers it promoted; the
+ * timeout is the backstop for when animationend never fires, which is what
+ * happens under reduced motion or an empty matrix.
+ */
+function revealOnce(host) {
+  if (!motionOK()) return;
+  const cells = host.querySelectorAll('.cell');
+  const last = cells[cells.length - 1];
+  if (!last) return;
+  host.classList.add('reveal');
+  const done = () => host.classList.remove('reveal');
+  last.addEventListener('animationend', done, { once: true });
+  setTimeout(done, 1600);
 }
 
 /** The overlay panel, with its own metric selector in the header. */
@@ -360,6 +605,8 @@ function heatmapCard({ metric, domain, note, control = null }) {
 
   const card = document.createElement('div');
   card.className = 'card';
+  // Lets a scale change find and replace just this panel.
+  card.dataset.metric = metric;
 
   const head = document.createElement('div');
   head.className = 'hm-head';
@@ -429,6 +676,10 @@ function buildGrid(metric, grid, rings, domain) {
       cell.dataset.r = r;
       cell.dataset.c = c;
       cell.dataset.metric = metric;
+      // Coordinates as custom properties so CSS can stagger the reveal off the
+      // top-left diagonal without an animation-delay computed per cell here.
+      cell.style.setProperty('--r', String(r));
+      cell.style.setProperty('--c', String(c));
 
       const stateName = d.states[r][c];
       const value = grid.values[r][c];
@@ -442,23 +693,28 @@ function buildGrid(metric, grid, rings, domain) {
       } else {
         const t = (value - lo) / span;
         cell.style.background = rampColor(grid.cmap, t);
-        if (state.showValues) {
-          cell.textContent = cellText(metric, value);
-          cell.style.color = isDark(grid.cmap, t) ? '#fff' : '#20292f';
-        }
+        // The readable ink for this fill, resolved once here because only this
+        // scope knows where the value sits on the ramp. CSS reads it back when
+        // the value layer is switched on.
+        cell.style.setProperty('--cell-ink',
+                               isDark(grid.cmap, t) ? '#fff' : '#20292f');
+        const val = document.createElement('span');
+        val.className = 'val';
+        val.textContent = cellText(metric, value);
+        cell.append(val);
       }
 
-      const ring = state.showRings && rings ? rings[r][c] : null;
+      // The ring and its glyph are built whatever the toggles say. That is
+      // what turns "Ring anomalies" and "Show values" into class flips on the
+      // grid instead of a rebuild of every cell.
+      const ring = rings ? rings[r][c] : null;
       if (ring) {
         cell.classList.add(ring.direction === 'above'
           ? 'ring-above' : 'ring-below');
-        if (!state.showValues) {
-          const g = document.createElement('span');
-          g.className = 'glyph';
-          g.textContent = ring.direction === 'above' ? '\u25b2' : '\u25bc';
-          g.style.color = ring.direction === 'above' ? '#111' : '#1f4e79';
-          cell.append(g);
-        }
+        const g = document.createElement('span');
+        g.className = 'glyph';
+        g.textContent = ring.direction === 'above' ? '\u25b2' : '\u25bc';
+        cell.append(g);
       }
       wrap.append(cell);
     });
@@ -466,12 +722,58 @@ function buildGrid(metric, grid, rings, domain) {
 
   wrap.addEventListener('mousemove', (ev) => {
     const cell = ev.target.closest('.cell');
-    if (!cell) { hideTooltip(); return; }
+    if (!cell) { clearCrosshair(wrap); hideTooltip(); return; }
+    setCrosshair(wrap, cell);
     showTooltip(tooltipHtml(Number(cell.dataset.r), Number(cell.dataset.c),
                             cell.dataset.metric), ev);
   });
-  wrap.addEventListener('mouseleave', hideTooltip);
+  wrap.addEventListener('mouseleave', () => {
+    clearCrosshair(wrap);
+    hideTooltip();
+  });
+  applyGridFlags(wrap);
   return wrap;
+}
+
+/**
+ * Light the hovered cell's row and column and dim the rest.
+ *
+ * Guarded on the coordinates so a pointer crossing one cell does the class
+ * work once rather than on every mousemove event. It touches ~38 cells per
+ * change, which is why it is worth not doing 60 times a second.
+ */
+function setCrosshair(grid, cell) {
+  const r = cell.dataset.r;
+  const c = cell.dataset.c;
+  if (grid.dataset.hr === r && grid.dataset.hc === c) return;
+  grid.dataset.hr = r;
+  grid.dataset.hc = c;
+
+  for (const lit of grid.querySelectorAll('.lit, .hot')) {
+    lit.classList.remove('lit', 'hot');
+  }
+  grid.classList.add('crosshair');
+  for (const node of grid.querySelectorAll(
+      `.cell[data-r="${r}"], .cell[data-c="${c}"]`)) {
+    node.classList.add('lit');
+  }
+  // The axis labels are the two values the reader is trying to recover, so
+  // they light with the row and column.
+  const ylab = grid.querySelectorAll('.ylab')[Number(r)];
+  const xlab = grid.querySelectorAll('.xlab')[Number(c)];
+  if (ylab) ylab.classList.add('lit');
+  if (xlab) xlab.classList.add('lit');
+  cell.classList.add('hot');
+}
+
+function clearCrosshair(grid) {
+  if (!grid.classList.contains('crosshair')) return;
+  delete grid.dataset.hr;
+  delete grid.dataset.hc;
+  grid.classList.remove('crosshair');
+  for (const lit of grid.querySelectorAll('.lit, .hot')) {
+    lit.classList.remove('lit', 'hot');
+  }
 }
 
 function tooltipHtml(r, c, metric) {
@@ -572,6 +874,22 @@ function svgEl(name, attrs, text) {
   return node;
 }
 
+/**
+ * Length of a polyline in user units.
+ *
+ * Computed from the coordinates rather than read off the element with
+ * getTotalLength(), because the chart is still detached from the document when
+ * it is built and a detached SVG geometry query is not reliable. The viewBox is
+ * in user units and stroke-dasharray is too, so this is exact.
+ */
+function polyLength(pts) {
+  let total = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  }
+  return total;
+}
+
 function niceTicks(lo, hi, count) {
   const raw = (hi - lo) / count;
   const mag = Math.pow(10, Math.floor(Math.log10(raw || 1)));
@@ -594,8 +912,9 @@ function lineChart(opts) {
   const {
     categories, series, band = null, yLabel = '', xLabel = '',
     height = 300, rotateX = true, refLines = [], pairLabels = [],
-    yUnit = '', yZero = false,
+    yUnit = '', yZero = false, animate = false,
   } = opts;
+  const drawOn = animate && motionOK();
   // With many categories every label would collide, so thin them out rather
   // than overlap them.
   const labelStride = categories.length > 24 ? 2 : 1;
@@ -623,7 +942,8 @@ function lineChart(opts) {
   const y = (v) => margin.top + plotH - ((v - lo) / (hi - lo)) * plotH;
 
   const svg = svgEl('svg', {
-    class: 'chart', viewBox: `0 0 ${width} ${height}`,
+    class: drawOn ? 'chart animate' : 'chart',
+    viewBox: `0 0 ${width} ${height}`,
     preserveAspectRatio: 'xMidYMid meet', role: 'img',
   });
 
@@ -667,6 +987,7 @@ function lineChart(opts) {
         const top = run.map((i) => `${x(i)},${y(a[i])}`);
         const bottom = run.slice().reverse().map((i) => `${x(i)},${y(b[i])}`);
         svg.append(svgEl('polygon', {
+          class: 'band',
           points: top.concat(bottom).join(' '),
           fill: band.color, opacity: band.opacity ?? 0.3,
         }));
@@ -694,17 +1015,29 @@ function lineChart(opts) {
   }
 
   // lines
-  for (const s of series) {
+  series.forEach((s, si) => {
     let run = [];
     const flush = () => {
       if (run.length > 1) {
-        svg.append(svgEl('polyline', {
-          points: run.map((i) => `${x(i)},${y(s.values[i])}`).join(' '),
+        const pts = run.map((i) => [x(i), y(s.values[i])]);
+        const line = svgEl('polyline', {
+          points: pts.map(([px, py]) => `${px},${py}`).join(' '),
           fill: 'none', stroke: s.color, 'stroke-width': s.width ?? 2,
           'stroke-linejoin': 'round', 'stroke-linecap': 'round',
           'stroke-dasharray': s.dashed ? '5 4' : null,
           opacity: s.opacity ?? 1,
-        }));
+        });
+        // A dashed series already owns stroke-dasharray, so it cannot also use
+        // it to mask itself; those lines just fade in with the rest.
+        if (drawOn && !s.dashed) {
+          line.classList.add('draw');
+          line.style.setProperty('--len', polyLength(pts).toFixed(1));
+          // Series are drawn in order. On the ageing chart that puts the
+          // flagged cohorts last, so they land on top of a settled grey pack,
+          // which is the same thing their colour is saying.
+          line.style.animationDelay = `${Math.min(si * 55, 420)}ms`;
+        }
+        svg.append(line);
       } else if (run.length === 1 && s.markers !== false) {
         svg.append(svgEl('circle', {
           cx: x(run[0]), cy: y(s.values[run[0]]), r: 2.6, fill: s.color,
@@ -750,7 +1083,7 @@ function lineChart(opts) {
         }
       }
     }
-  }
+  });
 
   // One label per category, centred in the band. Drawn after the lines so the
   // halo sits over them.
@@ -851,7 +1184,8 @@ function labelSelect() {
   sel.value = state.chartLabels;
   sel.addEventListener('change', () => {
     state.chartLabels = sel.value;
-    renderTrends();
+    // Same data, different annotation, so the lines must not redraw.
+    renderTrends({ animate: false });
     const next = el('charts').querySelector('.hm-ctl select');
     if (next) next.focus();
   });
@@ -859,7 +1193,13 @@ function labelSelect() {
   return wrap;
 }
 
-function renderTrends() {
+/**
+ * @param {{animate?: boolean}} [opts] Draw the lines on. Suppressed when only
+ *   the label mode changed: the chart is the same chart, so redrawing it would
+ *   be motion that says nothing happened to the data.
+ */
+function renderTrends(opts = {}) {
+  const animate = opts.animate !== false;
   const d = state.data;
   const host = el('charts');
   host.innerHTML = '';
@@ -922,7 +1262,7 @@ function renderTrends() {
       band: { from: 0, to: 1, color: C_GAP, opacity: 0.32 },
       yLabel: `bounce % (${state.data.meta.measure})`,
       xLabel: 'origination cohort',
-      yUnit: unit, height: 350, pairLabels,
+      yUnit: unit, height: 350, pairLabels, animate,
     }),
     [{ name: 'T (first presentation)', color: C_T },
      { name: 'T+1 (next presentation)', color: C_TP },
@@ -947,7 +1287,7 @@ function renderTrends() {
       refLines: median === null ? []
         : [{ value: median, label: `median ${median.toFixed(0)}%` }],
       yLabel: 'resolved (% of T bounce)', xLabel: 'origination cohort',
-      yUnit: '%', height: 275, yZero: true,
+      yUnit: '%', height: 275, yZero: true, animate,
     }),
     [{ name: 'share of T bounce resolved by T+1', color: C_RES },
      { name: 'median across these cohorts', color: '#8795a1', dashed: true }]));
@@ -981,7 +1321,7 @@ function renderTrends() {
       categories: d.mobs.map(String),
       series: profileSeries,
       yLabel: 'bounce % T (POS)', xLabel: 'MOB (months on book)',
-      yUnit: '%', height: 330, rotateX: false,
+      yUnit: '%', height: 330, rotateX: false, animate,
     }),
     flagged.map((p, i) => ({ name: p.cohort,
                              color: palette[i % palette.length] }))
@@ -1002,7 +1342,7 @@ function renderTrends() {
       ],
       band: { from: 0, to: 1, color: C_GAP, opacity: 0.3 },
       yLabel: 'bounce % (POS)', xLabel: 'MOB (months on book)',
-      yUnit: '%', height: 270, rotateX: false,
+      yUnit: '%', height: 270, rotateX: false, animate,
     }),
     [{ name: 'median T', color: C_T }, { name: 'median T+1', color: C_TP },
      { name: 'median resolved', color: C_GAP, fill: true, opacity: 0.3 }]));
@@ -1029,6 +1369,28 @@ function renderSpreadTable(rows) {
   el('spread-table').innerHTML =
     `<table><thead><tr>${head.map((h) => `<th>${esc(h)}</th>`).join('')}` +
     `</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+// A CSS counter needs @property to interpolate; without it `--n` stays an
+// unparsed string and the counter would render nothing. Detected rather than
+// assumed, so the fallback is a correct number rather than a blank tile.
+const CAN_COUNT = typeof CSS !== 'undefined'
+               && typeof CSS.registerProperty === 'function';
+
+/**
+ * A stat tile value, counting up from zero where that is possible.
+ *
+ * Only a leading whole number animates. Anything else -- a verdict word, an
+ * em dash, a decimal -- is rendered as plain text, and the unit is always
+ * static so the tile is readable the instant the animation is skipped.
+ */
+function statValue(v) {
+  const parts = /^(\d+)(\D*)$/.exec(String(v));
+  if (!parts || !CAN_COUNT || !motionOK()) {
+    return `<div class="v">${esc(v)}</div>`;
+  }
+  return `<div class="v count" style="--to:${parts[1]}">` +
+         `<span class="unit">${esc(parts[2])}</span></div>`;
 }
 
 // ------------------------------------------------------------- explanation
@@ -1062,7 +1424,7 @@ function renderExplain() {
   ];
   strip.innerHTML = stats.map(([k, v, note]) =>
     `<div class="stat"><div class="k">${esc(k)}</div>` +
-    `<div class="v">${esc(v)}</div><div class="n">${esc(note)}</div></div>`
+    statValue(v) + `<div class="n">${esc(note)}</div></div>`
   ).join('');
   host.append(strip);
 
@@ -1226,8 +1588,7 @@ function provenanceCard() {
 // bookmarked, which is how people share a finding with a colleague.
 const TABS = ['matrices', 'trends', 'explain'];
 
-function selectTab(name, pushHash) {
-  const target = TABS.includes(name) ? name : TABS[0];
+function applyTab(target, pushHash) {
   for (const t of document.querySelectorAll('.tab')) {
     const on = t.dataset.tab === target;
     t.classList.toggle('active', on);
@@ -1240,6 +1601,17 @@ function selectTab(name, pushHash) {
   if (pushHash && window.location.hash.slice(1) !== target) {
     window.location.hash = target;
   }
+}
+
+function selectTab(name, pushHash) {
+  const target = TABS.includes(name) ? name : TABS[0];
+  const current = document.querySelector('.tab.active')?.dataset.tab;
+  if (!current || current === target) return applyTab(target, pushHash);
+  // Which way the reader moved along the tab strip, so the outgoing and
+  // incoming panels travel the same direction the eye did.
+  document.documentElement.dataset.nav =
+    TABS.indexOf(target) > TABS.indexOf(current) ? 'fwd' : 'back';
+  withTransition(() => applyTab(target, pushHash));
 }
 
 for (const tab of document.querySelectorAll('.tab')) {

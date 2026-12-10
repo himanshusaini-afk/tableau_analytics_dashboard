@@ -24,8 +24,9 @@ from urllib.parse import parse_qs, urlparse
 
 from .analysis import build_payload
 from .config import Config
-from .tableau import (MeasureUnavailable, NoDataAvailable, TableauError,
-                      fetch_extract, matrices_from)
+from .filters import FILTERS, FILTERS_BY_ID, signature
+from .tableau import (FilterYieldsNoData, MeasureUnavailable, NoDataAvailable,
+                      Session, TableauError, fetch_extract, matrices_from)
 
 log = logging.getLogger(__name__)
 
@@ -56,8 +57,11 @@ class PayloadStore:
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._lock = threading.Lock()
-        self._extract = None
-        self._payloads: dict[str, dict] = {}
+        # Keyed by filter signature: a filtered slice is a different fetch,
+        # and must never be served from the unfiltered extract.
+        self._extracts: dict[str, tuple[float, object]] = {}
+        self._payloads: dict[tuple[str, str], dict] = {}
+        self._members: dict[str, list[str]] = {}
         self._built_at: float = 0.0
         self._error: str | None = None
 
@@ -66,42 +70,76 @@ class PayloadStore:
         return 0.0 if not self._built_at else time.time() - self._built_at
 
     def get(self, measure: str | None = None, force: bool = False,
-            prefer_live: bool | None = None) -> dict:
-        key = measure or self.cfg.measure
+            prefer_live: bool | None = None,
+            selected: dict[str, str] | None = None) -> dict:
+        cfg = self.cfg.with_filters(selected or {})
+        sig = signature(cfg.filters)
+        key = (sig, measure or cfg.measure)
         with self._lock:
-            stale = self.age_seconds >= self.cfg.payload_ttl_seconds
-            if force or stale or self._extract is None:
-                self._refetch(prefer_live=prefer_live)
+            cached = self._extracts.get(sig)
+            stale = not cached or (time.time() - cached[0]
+                                   >= self.cfg.payload_ttl_seconds)
+            if force or stale:
+                extract = fetch_extract(cfg, prefer_live=prefer_live)
+                self._extracts[sig] = (time.time(), extract)
+                for existing in [k for k in self._payloads if k[0] == sig]:
+                    del self._payloads[existing]
+                self._built_at = time.time()
+                self._error = None
             if key not in self._payloads:
-                self._payloads[key] = self._build(key)
+                self._payloads[key] = self._build(cfg, key[1], sig)
             return self._payloads[key]
 
-    def _refetch(self, prefer_live: bool | None = None) -> None:
-        self._extract = fetch_extract(self.cfg, prefer_live=prefer_live)
-        self._payloads.clear()
-        self._built_at = time.time()
-        self._error = None
-
-    def _build(self, measure: str) -> dict:
+    def _build(self, cfg: Config, measure: str, sig: str) -> dict:
         started = time.time()
-        cfg = self.cfg.for_measure(measure)
-        matrices = matrices_from(self._extract, cfg)
-        payload = build_payload(matrices, cfg)
+        scoped = cfg.for_measure(measure)
+        matrices = matrices_from(self._extracts[sig][1], scoped)
+        payload = build_payload(matrices, scoped)
         payload["meta"]["build_seconds"] = round(time.time() - started, 2)
-        log.info("payload built for %s in %.2fs (origin=%s, %d T findings)",
-                 measure, payload["meta"]["build_seconds"], matrices.origin,
-                 payload["meta"]["counts"]["findings_t"])
+        log.info("payload built: measure=%s filters=%s in %.2fs "
+                 "(origin=%s, %d T findings)",
+                 measure, sig, payload["meta"]["build_seconds"],
+                 matrices.origin, payload["meta"]["counts"]["findings_t"])
         return payload
 
+    def filter_options(self, prefer_live: bool | None = None) -> dict:
+        """Selectable values per filter, discovered from sibling views.
+
+        Cached for the process lifetime: these are dimension members, which
+        change far more slowly than the numbers, and each one costs a fetch.
+        """
+        with self._lock:
+            out = []
+            for spec in FILTERS:
+                if spec.id not in self._members:
+                    try:
+                        with Session(self.cfg) as session:
+                            self._members[spec.id] = \
+                                session.fetch_filter_members(spec)
+                    except (TableauError, OSError, ValueError) as e:
+                        log.warning("could not list %s members: %s",
+                                    spec.id, str(e)[:160])
+                        self._members[spec.id] = []
+                out.append({
+                    "id": spec.id,
+                    "label": spec.label,
+                    "help": spec.help,
+                    "values": self._members[spec.id],
+                })
+            return {"filters": out}
+
     def health(self) -> dict:
-        extract = self._extract
+        newest = max((t for t, _ in self._extracts.values()), default=0.0)
+        extract = next((e for t, e in self._extracts.values()
+                        if t == newest), None)
         return {
             "status": "ok" if self._payloads else "no-data",
             "payload_age_seconds": round(self.age_seconds, 1),
             "payload_ttl_seconds": self.cfg.payload_ttl_seconds,
-            "measures_built": sorted(self._payloads),
-            "origin": extract.origin if extract else None,
-            "source_as_of_utc": extract.source_as_of_utc if extract else None,
+            "slices_cached": sorted({k[0] for k in self._payloads}),
+            "measures_built": sorted({k[1] for k in self._payloads}),
+            "origin": getattr(extract, "origin", None),
+            "source_as_of_utc": getattr(extract, "source_as_of_utc", None),
             "last_error": self._error,
         }
 
@@ -119,6 +157,22 @@ def _measure_of(query: dict) -> str | None:
     values = query.get("measure") or []
     first = values[0].strip() if values else ""
     return first or None
+
+
+def _filters_of(query: dict) -> dict[str, str]:
+    """Read dimension filters from a query string.
+
+    Each filterable field is its own parameter, e.g.
+    ?Zone=North&Partner+Name=Vivo. Unknown parameters are ignored rather than
+    rejected so that adding a UI control never 400s an older server.
+    """
+    out: dict[str, str] = {}
+    for field in FILTERS_BY_ID:
+        values = query.get(field) or []
+        first = values[0].strip() if values else ""
+        if first:
+            out[field] = first
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -164,32 +218,48 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:                                  # noqa: N802
         parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
         if parsed.path == "/api/refresh":
             self._with_payload(force=True, prefer_live=True,
-                               measure=_measure_of(parse_qs(parsed.query)))
+                               measure=_measure_of(query),
+                               selected=_filters_of(query))
         else:
             self._error(HTTPStatus.NOT_FOUND,
                         f"no POST route for {parsed.path}")
 
     def _api_get(self, path: str, query: dict) -> None:
         if path in ("/api/dashboard", "/api/payload.json"):
-            self._with_payload(force=False, measure=_measure_of(query))
+            self._with_payload(force=False, measure=_measure_of(query),
+                               selected=_filters_of(query))
+        elif path == "/api/filters":
+            try:
+                self._json(HTTPStatus.OK, self.store.filter_options())
+            except Exception as e:                             # noqa: BLE001
+                self._error(HTTPStatus.BAD_GATEWAY, f"{type(e).__name__}: {e}")
         elif path == "/api/health":
             self._json(HTTPStatus.OK, self.store.health())
         else:
             self._error(HTTPStatus.NOT_FOUND, f"no route for {path}")
 
     def _with_payload(self, force: bool, prefer_live: bool | None = None,
-                      measure: str | None = None) -> None:
+                      measure: str | None = None,
+                      selected: dict[str, str] | None = None) -> None:
         try:
             payload = self.store.get(measure=measure, force=force,
-                                     prefer_live=prefer_live)
+                                     prefer_live=prefer_live,
+                                     selected=selected)
         except NoDataAvailable as e:
             self.store.note_error(str(e))
             self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(e),
                         "Connect to the network that can reach Tableau, or "
                         "point BOUNCE_SEED_CACHE_DIRS at a directory holding "
                         "a saved .multipart response.")
+        except FilterYieldsNoData as e:
+            # Ordinary browsing outcome, not a fault: most partners have no
+            # cohort history. 404 so the UI can keep the previous view.
+            self._error(HTTPStatus.NOT_FOUND, str(e),
+                        "Pick a different combination. Clearing one filter at "
+                        "a time shows which one empties the slice.")
         except MeasureUnavailable as e:
             # A request problem, not a connection or credential problem.
             self._error(HTTPStatus.BAD_REQUEST, str(e),

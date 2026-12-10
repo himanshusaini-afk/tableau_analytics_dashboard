@@ -8,6 +8,10 @@
 </head>
 <body>
 
+<!-- The title block scrolls away: the scope line and the rule version are read
+     once. The banner and the tabs do not, because on the Explanation tab the
+     page runs to several thousand pixels and a staleness warning that scrolls
+     out of sight is a staleness warning nobody sees. -->
 <header class="topbar">
   <div class="brand">
     <h1>Tableau Analytics</h1>
@@ -16,6 +20,7 @@
   <div class="provenance">
     <!-- Data-scope control: it changes both tabs, so it lives in the page
          header rather than in either tab's control bar. -->
+    <span class="filter-bar" id="filter-bar"></span>
     <label class="hm-ctl" id="measure-ctl" hidden>
       <span>Measure</span>
       <select id="sel-measure"></select>
@@ -27,6 +32,8 @@
     </button>
   </div>
 </header>
+
+<div class="chrome">
 
 <div class="banner" id="banner" hidden></div>
 
@@ -41,6 +48,8 @@
     Explanation
   </button>
 </nav>
+
+</div><!-- /.chrome -->
 
 <main>
   <!-- ------------------------------------------------------ heatmaps ---- -->

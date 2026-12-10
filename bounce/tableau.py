@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config
+from .filters import members_from_sheets, signature, vf_params
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +81,16 @@ class MeasureUnavailable(TableauError):
     Distinct from TableauError because it is a problem with the request, not
     with the connection or the credentials, and the two deserve different
     status codes and different advice.
+    """
+
+
+class FilterYieldsNoData(TableauError):
+    """The filter selection is valid but matches no cohort history.
+
+    Separate from MeasureUnavailable because the cause is the opposite: the
+    measure is fine, the slice is just empty. Many of the 89 partners have no
+    cohort history at all, so this is an ordinary outcome of browsing, not a
+    fault.
     """
 
 
@@ -284,10 +295,20 @@ class Session:
         }
 
     # ------------------------------------------------------------- fetching
-    def fetch_all_data(self, save_to: Path | None = None) -> dict[str, str]:
-        """GET /views/{id}/allData -> {worksheet name: csv text}."""
-        url = (f"{self.base}/views/{self.cfg.view_id}/allData?"
-               + urllib.parse.urlencode({"maxAge": "1"}))
+    def fetch_all_data(self, save_to: Path | None = None,
+                       view_id: str | None = None,
+                       filters: dict[str, str] | None = None
+                       ) -> dict[str, str]:
+        """GET /views/{id}/allData -> {worksheet name: csv text}.
+
+        `filters` is a {field: value} selection; it is translated to vf_
+        parameters. Only fields proven to reach the matrix should be passed,
+        and "All" must never be: see bounce.filters for why.
+        """
+        params = {"maxAge": "1"}
+        params.update(vf_params(filters or {}))
+        url = (f"{self.base}/views/{view_id or self.cfg.view_id}/allData?"
+               + urllib.parse.urlencode(params))
         status, body, _ = _http("GET", url, self.cfg.http_timeout, self.token)
         if status != 200:
             raise TableauError(f"allData failed (HTTP {status}): {body[:200]!r}")
@@ -295,12 +316,24 @@ class Session:
             # The trailing Z marks this as UTC. The research scripts in the
             # sibling folder stamp local time with the same digit layout, and
             # the two are easy to confuse when both land in one directory.
-            stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            save_to.mkdir(parents=True, exist_ok=True)
-            target = save_to / f"alldata_{stamp}.multipart"
-            target.write_bytes(body)
-            log.info("cached raw body -> %s", target)
+            #
+            # Only the unfiltered pull is cached. A filtered one is a different
+            # slice of the book, and letting it land in the same directory
+            # would make the offline fallback silently serve one zone's numbers
+            # as though they were the whole portfolio.
+            if not filters:
+                stamp = dt.datetime.now(dt.timezone.utc).strftime(
+                    "%Y%m%dT%H%M%SZ")
+                save_to.mkdir(parents=True, exist_ok=True)
+                target = save_to / f"alldata_{stamp}.multipart"
+                target.write_bytes(body)
+                log.info("cached raw body -> %s", target)
         return split_multipart(body)
+
+    def fetch_filter_members(self, spec) -> list[str]:
+        """Distinct members of a filter's dimension, from its source view."""
+        sheets = self.fetch_all_data(view_id=spec.source_view)
+        return members_from_sheets(sheets, spec.source_column)
 
 
 # -------------------------------------------------------------------- parse
@@ -351,6 +384,7 @@ class Extract:
     retrieved_at_utc: str | None
     origin: str                      # "live" | "cache"
     cache_file: str | None = None
+    filters: dict[str, str] | None = None
 
     @property
     def worksheets(self) -> tuple[str, ...]:
@@ -375,6 +409,7 @@ class Matrices:
     worksheets: tuple[str, ...] = ()
     measure: str = ""
     measures_available: tuple[dict, ...] = ()
+    filters: dict[str, str] | None = None
 
     @property
     def cohorts(self) -> list[str]:
@@ -554,19 +589,32 @@ def fetch_extract(cfg: Config, prefer_live: bool | None = None) -> Extract:
     passing stale numbers off as current.
     """
     want_live = cfg.prefer_live if prefer_live is None else prefer_live
+    selected = cfg.filters
     if want_live:
         try:
             with Session(cfg) as session:
                 fresh = session.freshness()
-                sheets = session.fetch_all_data(save_to=cfg.cache_dir)
-            log.info("live fetch ok: %d worksheets", len(sheets))
+                sheets = session.fetch_all_data(save_to=cfg.cache_dir,
+                                                filters=selected)
+            log.info("live fetch ok: %d worksheets, filters=%s",
+                     len(sheets), signature(selected))
             return Extract(sheets=sheets,
                            source_as_of_utc=fresh["source_as_of_utc"],
                            retrieved_at_utc=fresh["retrieved_at_utc"],
-                           origin="live")
+                           origin="live", filters=dict(selected))
         except (TableauError, OSError, ValueError, KeyError) as e:
             log.warning("live fetch failed (%s); falling back to cache",
                         str(e)[:200])
+
+    if selected:
+        # The cache only ever holds the unfiltered portfolio. Serving it for a
+        # filtered request would present one zone's or partner's numbers as
+        # the whole book, which is worse than refusing.
+        raise NoDataAvailable(
+            f"Cannot apply filters ({signature(selected)}) without a live "
+            f"connection: filtering happens on the Tableau server, and the "
+            f"local cache holds only the unfiltered extract. Clear the "
+            f"filters to work offline.")
 
     sheets, path = load_cached(cfg)
     # When reading a cache we know when the file was written, not when Tableau
@@ -579,7 +627,7 @@ def fetch_extract(cfg: Config, prefer_live: bool | None = None) -> Extract:
                  .replace(microsecond=0).isoformat())
     return Extract(sheets=sheets, source_as_of_utc=None,
                    retrieved_at_utc=written, origin="cache",
-                   cache_file=path.name)
+                   cache_file=path.name, filters={})
 
 
 def matrices_from(extract: Extract, cfg: Config) -> Matrices:
@@ -597,6 +645,14 @@ def matrices_from(extract: Extract, cfg: Config) -> Matrices:
                 f"unknown measure {cfg.measure!r}. This view publishes: "
                 f"{', '.join(sorted(known)) or 'none'}.")
         if not chosen["available"]:
+            # An active filter that matched nothing empties every worksheet,
+            # which looks identical to an unpopulated measure. Distinguish
+            # them, or browsing partners reports the wrong cause.
+            selected = extract.filters or {}
+            if selected:
+                raise FilterYieldsNoData(
+                    f"No cohort history for {signature(selected)}. The filter "
+                    f"is valid but this slice of the book is empty.")
             raise MeasureUnavailable(
                 f"measure {cfg.measure!r} has no data in this extract "
                 f"({cfg.sheet_t!r} has {chosen['t_rows']} rows, "
@@ -611,7 +667,8 @@ def matrices_from(extract: Extract, cfg: Config) -> Matrices:
         origin=extract.origin, cache_file=extract.cache_file,
         worksheets=extract.worksheets,
         measure=cfg.measure,
-        measures_available=tuple(measures))
+        measures_available=tuple(measures),
+        filters=dict(extract.filters or {}))
 
 
 def load_matrices(cfg: Config, prefer_live: bool | None = None) -> Matrices:

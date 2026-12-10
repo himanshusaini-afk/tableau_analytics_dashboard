@@ -87,6 +87,9 @@ class Config:
         "BOUNCE_COHORT_LAST", "10-2026"))
     partner_label: str = field(default_factory=lambda: _str(
         "BOUNCE_PARTNER_LABEL", "Samsung Mobility"))
+    # Dimension filter selection, as (field, value) pairs. A tuple rather than
+    # a dict so the config stays hashable and usable as a cache key.
+    filter_pairs: tuple[tuple[str, str], ...] = ()
 
     # -------------------------------------------------------- detection
     min_history: int = field(default_factory=lambda: _int(
@@ -146,6 +149,20 @@ class Config:
 
     def sheet_name(self, measure: str, flag: str) -> str:
         return self.sheet_template.format(measure=measure, flag=flag)
+
+    def with_filters(self, selected: dict[str, str]) -> "Config":
+        """A copy carrying a dimension filter selection.
+
+        Stored as a sorted tuple of pairs so the config stays hashable and the
+        cache key is order-independent.
+        """
+        from .filters import normalise
+        clean = normalise(selected)
+        return replace(self, filter_pairs=tuple(sorted(clean.items())))
+
+    @property
+    def filters(self) -> dict[str, str]:
+        return dict(self.filter_pairs)
 
     def for_measure(self, measure: str) -> "Config":
         """A copy reading a different measure family.

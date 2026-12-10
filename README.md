@@ -42,6 +42,34 @@ environment variable too; `.env.example` lists them all. A Tableau Cloud PAT
 expires after 15 consecutive unused days, and creating a new token with the
 same name silently invalidates the old one.
 
+## Dimension filters
+
+Two filters reach the matrices and are offered in the page header. Both are
+applied by Tableau server-side, so each change is a fetch:
+
+| Filter | Values | Effect |
+|---|---|---|
+| `Zone` | East, North, South, West | same 19x20 grid, every rate re-cut |
+| `Partner Name` | 74 partners | grid shrinks to that partner's history |
+
+They combine. Verified against the live server, outstanding POS by zone:
+East [redacted], North [redacted], South [redacted], West [redacted]; and
+`Zone=North` + `Partner Name=Vivo` gives [redacted].
+
+The anomaly scan re-runs per slice, which is the point of having the filter at
+all: unfiltered the rule flags 17 cells, `Zone=North` flags 16 and
+`Zone=South` flags 20. The problem is not evenly spread.
+
+Anything the server will not honour is dropped rather than displayed as
+working, so `?Cohort=01-2026` returns the unfiltered matrix with
+`meta.filters` empty instead of pretending. Many partners have no cohort
+history; those return HTTP 404 with a message saying the slice is empty rather
+than a misleading zero-filled grid.
+
+Filtering needs a live connection. The local cache holds only the unfiltered
+extract, and serving it for a filtered request would present one zone's
+numbers as the whole portfolio, so `--offline` with filters is refused.
+
 ## Measure families
 
 The view publishes one worksheet pair per measure family, and the dashboard
@@ -136,11 +164,26 @@ These were established by testing against the live server; the research folder
 - **All timestamps are UTC.** The dashboard's "Last Update" label tracked the
   Tableau datasource `updatedAt` within 8 seconds on two consecutive days.
   Reading it as IST is a 5.5 hour error.
-- **Tableau's `vf_` filters do not reach this dashboard's inner worksheets.**
-  Field names validate but values are silently dropped, so every number is the
-  saved view state: Samsung Mobility, POS, everything else All. The dashboard
-  therefore offers no partner, state or programme filter, because it could not
-  honour one.
+- **Only some `vf_` filters reach this matrix, and testing for it is harder
+  than it looks.** `Zone` and `Partner Name` are honoured. `Cohort`, `MOB`,
+  `Bounce Flag`, `Select View`, `NACH Status`, `State` and `Region` are
+  accepted and then silently dropped. An unknown field name returns HTTP 200,
+  not 400, so the server cannot be asked which fields exist.
+
+  Two traps make this easy to get wrong, and an earlier round of this work got
+  it wrong in both ways at once:
+
+  1. **Testing with a value the saved view already has.** The saved state is
+     Partner = Samsung Mobility, so `vf_Partner Name=Samsung Mobility` is a
+     no-op. "Nothing changed" is not "the filter was ignored".
+  2. **Comparing row counts.** A Zone filter changes the values in a
+     cohort x MOB grid and leaves its shape alone, so 210 rows before and
+     after proves nothing.
+
+  The test that works is a value that cannot match: if the filter is live, the
+  matrix comes back empty. `vf_Zone=ZZZ` returns 0 rows, `vf_Cohort=ZZZ-9999`
+  returns all 210. Also note **`All` is not a valid value** -- passing it
+  empties the matrix; omit the parameter to mean "unrestricted".
 - **VizQL Data Service is not available.** A Viewer PAT gets `403800` on every
   datasource on the site; site role caps that capability and no per-datasource
   grant lifts it. Arbitrary slicing needs a Creator PAT.
@@ -176,8 +219,10 @@ dashboard/
 |---|---|
 | `GET /api/dashboard` | the whole payload; cached for 15 minutes |
 | `GET /api/dashboard?measure=POS` | the payload for one measure family |
+| `GET /api/dashboard?Zone=North&Partner+Name=Vivo` | a filtered slice |
+| `GET /api/filters` | selectable values per filter |
 | `POST /api/refresh` | forces a live re-fetch, then the payload |
-| `GET /api/health` | origin, payload age, families built, last error |
+| `GET /api/health` | origin, payload age, slices and families cached, last error |
 
 One payload holds everything, so the front end never orchestrates partial
 state and the whole dashboard is reproducible from a single saved file:
