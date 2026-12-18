@@ -106,6 +106,15 @@
   <section class="tab-panel" id="panel-explain" role="tabpanel">
     <div id="explain"></div>
   </section>
+
+  <!-- ------------------------------------------------- cell drill-down ---- -->
+  <!-- Reached by clicking a cell, not by a tab: it is about one cell rather
+       than the matrix, and the hash carries the cell so a finding can be
+       shared as a link. -->
+  <section class="tab-panel" id="panel-cell" role="region"
+           aria-label="Cell attribution">
+    <div id="cell-view"></div>
+  </section>
 </main>
 
 <div class="tooltip" id="tooltip" hidden></div>

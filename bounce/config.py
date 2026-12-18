@@ -77,10 +77,12 @@ class Config:
         "BOUNCE_SHEET_T_PLUS", ""))
 
     # ------------------------------------------------------------ scope
-    # The saved view state this data reflects. Tableau's vf_ filters do NOT
-    # propagate into this dashboard's inner worksheets (proven by
-    # cohort_bounce_T_POS/test_filters.py), so these are descriptive labels,
-    # not things the dashboard can change.
+    # The saved view state this data reflects. These two are descriptive
+    # labels, but not for the reason this comment used to give: it claimed
+    # vf_ filters never propagate into the inner worksheets, and that is
+    # wrong (see bounce.filters). They are descriptive because `vf_Cohort`
+    # specifically IS one of the fields Tableau drops, so the cohort window
+    # is applied locally in tableau.in_scope after the rows arrive.
     cohort_first: str = field(default_factory=lambda: _str(
         "BOUNCE_COHORT_FIRST", "04-2025"))
     cohort_last: str = field(default_factory=lambda: _str(

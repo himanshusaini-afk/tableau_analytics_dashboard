@@ -61,12 +61,16 @@ come back untouched.
 
 | Filter | Members | Effect |
 |---|---|---|
-| `Zone` | East, North, South, West | re-rates the full 19x20 grid |
-| `Partner Name` | 74, of which 67 have history | narrows to that partner |
-| `DPD Bucket` | 8 buckets | narrows to accounts in that bucket |
-| `MOB Band` | 1-3, 4-6, 7-12 | narrows which MOB columns populate |
-| `Bureau Score Band` | `NTC` known | NTC is [redacted] and bounces [redacted] vs [redacted] |
-| `DP Band` | `0%` known | the 0% band is [redacted] and bounces [redacted] |
+| `Zone` | East, North, South, West — all 4 have history | re-rates the full 19x20 grid |
+| `Partner Name` | 87, of which 80 have history | narrows to that partner |
+| `DPD Bucket` | 8 buckets, 6 with history | narrows to accounts in that bucket |
+| `MOB Band` | 1-3, 4-6, 7-12 | narrows which MOB columns populate; reaches MOB 1-12 only |
+| `Bureau Score Band` | `NTC` only — domain not enumerable | NTC bounces materially worse than the book |
+| `DP Band` | 0%, 0-10%, 10-20%, 20-25%, 25-50%, >50% | the 0% band bounces *better* than average |
+
+Measured amounts and rates are deliberately absent from this repository; they
+are the book's size and its partner exposure. They are kept locally in
+`NOTES-portfolio-figures.md`, which is gitignored.
 
 **Live but not offered** (6). Tableau will not list a filter's domain over
 REST without VizQL Data Service, which this token is denied, and probing
@@ -199,8 +203,9 @@ These were established by testing against the live server; the research folder
 
 - **Blank and 0.00% are different, and cells move between them.** A blank cell
   was never reported. A `0.00%` cell means the billing cycle had just opened.
-  `10-2026` MOB 2 was blank on 1 December, read `0.00%` on 2 December and
-  `[redacted]` on 8 December. Never coerce blank to zero. The two states render
+  one late cohort's MOB 2 cell was blank on 1 December, read `0.00%` on
+  2 December and carried a double-digit rate by 8 December, all within a
+  week. Never coerce blank to zero. The two states render
   differently and neither enters the statistics.
 - **All timestamps are UTC.** The dashboard's "Last Update" label tracked the
   Tableau datasource `updatedAt` within 8 seconds on two consecutive days.

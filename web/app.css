@@ -666,8 +666,15 @@ svg.chart.animate text.pair-value {
 table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
 th, td { padding: 6px 9px; text-align: right; white-space: nowrap;
          border-bottom: 1px solid var(--rule-soft); }
+/* `top: 0`, not an offset for the pinned chrome. .table-wrap sets
+   `overflow-x: auto`, which makes overflow-y compute to `auto` as well, so the
+   wrap is the sticky scrollport rather than the viewport. Any non-zero `top`
+   therefore shoves the header down INTO its own tbody instead of clearing the
+   chrome -- it rendered between the first and second rows.
+   z-index keeps it above the hovered row's accent bar. */
 th { color: var(--ink-soft); font-weight: 600; text-align: right;
-     border-bottom: 1px solid var(--rule); position: sticky; top: 0;
+     border-bottom: 1px solid var(--rule);
+     position: sticky; top: 0; z-index: 1;
      background: var(--card); }
 th:first-child, td:first-child { text-align: left; }
 
@@ -739,6 +746,161 @@ td.muted { color: var(--ink-faint); }
 
 .loading { padding: 60px 0; text-align: center; color: var(--ink-faint); }
 
+/* ------------------------------------------------------- cell drill-down */
+/* A ringed cell is clickable, so it has to look clickable and take focus.
+   Keyboard reachability is the point as much as the pointer: the whole
+   per-cell evidence layer was mouse-only before this. */
+.cell.drillable { cursor: pointer; }
+.cell.drillable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  z-index: 4;
+}
+.hm-grid.show-rings .cell.drillable::after {
+  content: '';
+  position: absolute;
+  inset: auto 1px 1px auto;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-bottom: 4px solid var(--ring-ink);
+  opacity: .55;
+  transition: opacity var(--t-fast) var(--e-out);
+}
+.cell.drillable:hover::after { opacity: 1; }
+
+.cell-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+/* The chip the clicked cell morphs into. Paired by view-transition-name, so
+   the matrix cell appears to expand into this header rather than the page
+   being replaced by an unrelated screen. */
+.cell-chip { view-transition-name: zoom-cell; }
+.cell-chip {
+  flex: none;
+  width: 92px;
+  height: 92px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 23px;
+  font-weight: 700;
+  color: var(--cell-ink, #20292f);
+  box-shadow: var(--shadow);
+}
+.cell-ident { flex: 1 1 320px; min-width: 260px; }
+.cell-ident h2 { font-size: 20px; }
+.cell-ident .sub { margin-top: 4px; }
+.cell-actions { display: flex; gap: 8px; align-items: center; }
+
+.cov {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  margin-bottom: 12px;
+  background: var(--rule-soft);
+  color: var(--ink-soft);
+}
+/* Coverage is stated before any ranking. A dimension covering 15% of the base
+   cannot name a cause however large its effects look, so the warning colour
+   is load-bearing rather than decorative. */
+.cov.thin { background: var(--warn-bg); color: var(--warn-ink); }
+.cov .n { font-weight: 700; font-variant-numeric: tabular-nums; }
+
+.verdict-line {
+  font-size: 14px;
+  line-height: 1.55;
+  border-left: 3px solid var(--rule);
+  padding-left: 12px;
+  margin: 0 0 14px;
+}
+.verdict-line.concentrated { border-left-color: #a7291c; }
+.verdict-line.broad-based { border-left-color: var(--accent); }
+.verdict-line.mixed { border-left-color: #8a6d1f; }
+.verdict-line.insufficient-coverage,
+.verdict-line.indeterminate { border-left-color: var(--ink-faint);
+                              color: var(--ink-soft); }
+
+/* Contribution bars. Signed, drawn from a centre line, with the lift beside
+   them: the bar is how much the slice moved the cell, the lift is whether
+   that is more than its size explains. */
+.bars { display: grid; gap: 5px; }
+.bar-row {
+  display: grid;
+  grid-template-columns: 110px 1fr 76px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+.bar-row .who { text-align: right; color: var(--ink-soft);
+                white-space: nowrap; overflow: hidden;
+                text-overflow: ellipsis; }
+.bar-track { position: relative; height: 20px; }
+.bar-track::before {
+  content: '';
+  position: absolute;
+  left: var(--zero, 50%);
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  background: var(--rule);
+}
+.bar-fill {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  border-radius: 2px;
+  transform: scaleX(0);
+  transform-origin: var(--grow, left);
+  animation: bar-in var(--t-slow) var(--e-out) forwards;
+  animation-delay: calc(var(--i, 0) * 45ms);
+}
+@keyframes bar-in { to { transform: scaleX(1); } }
+.bar-row .lift {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+/* Over-represented relative to size: the signal that makes a slice a cause. */
+.bar-row .lift.over { color: #a7291c; font-weight: 700; }
+.bar-row .lift.under { color: var(--ink-faint); }
+
+.attr-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+.attr-progress .track {
+  flex: 1 1 auto;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--rule-soft);
+  overflow: hidden;
+}
+.attr-progress .fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 3px;
+  transform-origin: left;
+  transition: transform var(--t-base) var(--e-out);
+}
+.attr-progress .what { flex: none; min-width: 210px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .bar-fill { animation: none; transform: scaleX(1); }
+}
+
 /* --------------------------------------------------- scroll-driven reveal */
 /* Scoped to the two panels that genuinely scroll. The Heatmaps panel is left
    out on purpose: its cells already unfurl on mount, and a card rising while
@@ -761,11 +923,6 @@ td.muted { color: var(--ink-faint); }
 @keyframes rise-in { from { opacity: 0; transform: translateY(16px); } }
 
 /* ------------------------------------------------------------ count-up */
-/* The stat strip is the first thing on the Explanation tab, so its numbers
-   roll up. Only whole numbers take part, because a CSS counter is an integer,
-   and the unit stays static text so the tile reads correctly the moment the
-   animation is skipped. The markup is only emitted when @property is
-   supported; otherwise the number is plain text. */
 /* The count-up is driven from script, writing real text into the tile, so no
    rule here is load-bearing for the number itself. The previous CSS-counter
    version put the digits inside @keyframes, where `animation-fill-mode: both`

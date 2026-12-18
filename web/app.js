@@ -181,8 +181,11 @@ async function load(force) {
     if (state.mob === null || !body.mobs.includes(state.mob)) {
       state.mob = body.meta.focus_mob;
     }
-    renderAll();
+    // Cleared before rendering, not after: renderHeader raises the staleness
+    // banner when the payload came from cache, and clearing afterwards wiped
+    // it every time. The badge said CACHE with nothing explaining why.
     setBanner(null);
+    renderAll();
   } catch (e) {
     setBanner(`Could not load data. ${e.message}`, true);
     el('badge-origin').textContent = 'error';
@@ -251,9 +254,10 @@ function renderHeader() {
 /**
  * Dimension filters, one dropdown per field Tableau will actually honour.
  *
- * Only Zone and Partner reach this matrix. Cohort, MOB, Bounce Flag, Select
- * View, NACH Status, State and Region are accepted by the server and then
- * silently dropped, so offering them would be a lie. See bounce/filters.py.
+ * Six fields reach this matrix: Zone, Partner, DPD bucket, MOB band, Bureau
+ * band and Down payment. Cohort, MOB, Bounce Flag, Select View, NACH Status,
+ * State, Region and Lead Source are accepted by the server and then silently
+ * dropped, so offering them would be a lie. See bounce/filters.py.
  *
  * Filtering happens on the Tableau server, so each change is a fetch. The
  * previous numbers are cleared rather than left under a new label.
@@ -742,6 +746,20 @@ function buildGrid(metric, grid, rings, domain) {
         g.textContent = ring.direction === 'above' ? '\u25b2' : '\u25bc';
         cell.append(g);
       }
+
+      // Only a flagged cell can be drilled into: attribution compares the cell
+      // with its own vintage norm, and an unflagged cell has no deviation to
+      // decompose. Made focusable so the evidence is reachable without a
+      // mouse, which it previously was not.
+      if (ring && value !== null && value !== undefined) {
+        cell.classList.add('drillable');
+        cell.tabIndex = 0;
+        cell.setAttribute('role', 'button');
+        cell.setAttribute(
+          'aria-label',
+          `${cohort} at MOB ${mob}, ${fmtMetric(metric, value)}, flagged ` +
+          `${ring.direction} the vintage norm. Open attribution.`);
+      }
       wrap.append(cell);
     });
   });
@@ -757,6 +775,43 @@ function buildGrid(metric, grid, rings, domain) {
     clearCrosshair(wrap);
     hideTooltip();
   });
+
+  // Delegated, like the tooltip: one listener per grid rather than one per
+  // cell, so a 19x20 matrix stays 380 nodes and no more.
+  wrap.addEventListener('click', (ev) => {
+    const cell = ev.target.closest('.cell.drillable');
+    if (cell) openCell(d.cohorts[Number(cell.dataset.r)],
+                       d.mobs[Number(cell.dataset.c)], cell);
+  });
+  wrap.addEventListener('keydown', (ev) => {
+    const cell = ev.target.closest?.('.cell');
+    if (!cell) return;
+    if ((ev.key === 'Enter' || ev.key === ' ')
+        && cell.classList.contains('drillable')) {
+      ev.preventDefault();
+      openCell(d.cohorts[Number(cell.dataset.r)],
+               d.mobs[Number(cell.dataset.c)], cell);
+      return;
+    }
+    // Arrow keys walk the grid, so a keyboard reader can sweep a row or a
+    // column the way the crosshair lets a pointer do.
+    const step = { ArrowRight: [0, 1], ArrowLeft: [0, -1],
+                   ArrowDown: [1, 0], ArrowUp: [-1, 0] }[ev.key];
+    if (!step) return;
+    ev.preventDefault();
+    const next = wrap.querySelector(
+      `.cell[data-r="${Number(cell.dataset.r) + step[0]}"]` +
+      `[data-c="${Number(cell.dataset.c) + step[1]}"]`);
+    if (!next) return;
+    if (next.tabIndex !== 0) next.tabIndex = -1;
+    next.focus();
+    setCrosshair(wrap, next);
+    const box = next.getBoundingClientRect();
+    showTooltip(tooltipHtml(Number(next.dataset.r), Number(next.dataset.c),
+                            next.dataset.metric),
+                { clientX: box.right, clientY: box.bottom });
+  });
+
   applyGridFlags(wrap);
   return wrap;
 }
@@ -1630,6 +1685,568 @@ function provenanceCard() {
   return card;
 }
 
+// ------------------------------------------------------------ drill-down
+/**
+ * Per-cell attribution: which slice of the book moved this number.
+ *
+ * Each slice is a server-side filtered Tableau render of several seconds, so
+ * the work runs as a background job and this polls it. Zone is 4 renders, DPD
+ * Bucket is 8.
+ *
+ * The reporting order is deliberate: coverage first, then the verdict, then
+ * the numbers. A dimension covering 15% of the base cannot name a cause
+ * however large its effects look, and putting the ranking first invites
+ * reading it as one.
+ */
+const cellView = {
+  cohort: null,
+  mob: null,
+  dims: null,          // from /api/attribution/dimensions
+  selected: [],        // dimension ids to run
+  job: null,
+  timer: null,
+  result: null,
+  error: null,
+  swatch: null,        // the clicked cell's colour, for the morph
+};
+
+function openCell(cohort, mob, fromEl) {
+  if (fromEl) {
+    const style = getComputedStyle(fromEl);
+    cellView.swatch = {
+      background: style.backgroundColor,
+      ink: fromEl.style.getPropertyValue('--cell-ink') || '#20292f',
+      text: fromEl.querySelector('.val')?.textContent || '',
+    };
+    // Paired with .cell-chip, so the matrix cell expands into the detail
+    // header instead of the page being replaced by an unrelated screen.
+    fromEl.style.viewTransitionName = 'zoom-cell';
+  }
+  const clear = () => { if (fromEl) fromEl.style.viewTransitionName = ''; };
+  const go = () => showCell(cohort, mob, true);
+  if (!document.startViewTransition || !motionOK()) { go(); clear(); return; }
+  // The name must be released once the morph is over: two elements may never
+  // hold the same view-transition-name, so a second drill-down would fail.
+  document.startViewTransition(go).finished.then(clear, clear);
+}
+
+function showCell(cohort, mob, pushHash) {
+  // Writing the hash fires hashchange, which routes straight back here, so
+  // every open ran twice: two identical dimension lookups, and the second
+  // pass wiped the job the first had just started.
+  if (cellView.cohort === cohort && cellView.mob === mob
+      && document.getElementById('panel-cell').classList.contains('active')) {
+    return;
+  }
+  cellView.cohort = cohort;
+  cellView.mob = mob;
+  cellView.result = null;
+  cellView.error = null;
+  cellView.job = null;
+  if (cellView.timer) { clearTimeout(cellView.timer); cellView.timer = null; }
+
+  for (const t of document.querySelectorAll('.tab')) {
+    t.classList.remove('active');
+    t.setAttribute('aria-selected', 'false');
+  }
+  for (const p of document.querySelectorAll('.tab-panel')) {
+    p.classList.toggle('active', p.id === 'panel-cell');
+  }
+  hideTooltip();
+  if (pushHash) {
+    const target = `cell/${cohort}/${mob}`;
+    if (window.location.hash.slice(1) !== target) window.location.hash = target;
+  }
+  renderCellView();
+  // The .catch matters: without it a throw anywhere in the render path
+  // rejected this chain silently, startAttribution never ran, and the panel
+  // sat on "resolving the cell" forever with nothing in the console.
+  if (!cellView.dims) {
+    loadDimensions().then(startAttribution).catch((e) => {
+      cellView.error = `Attribution could not start: ${e.message}`;
+      renderCellView();
+    });
+  } else {
+    startAttribution();
+  }
+}
+
+async function loadDimensions() {
+  try {
+    const res = await fetch('/api/attribution/dimensions' + buildQuery());
+    // Static files are read from disk per request but the Python process is
+    // not, so a server started before the attribution routes existed serves
+    // this page and then 404s its API. Say that, rather than rendering an
+    // empty picker and letting the reader wonder what they did wrong.
+    if (res.status === 404) {
+      throw new Error('this server process has no attribution API. Stop it '
+        + 'and run `python run.py` again to load the current bounce/server.py.');
+    }
+    const body = await res.json();
+    if (!res.ok) {
+      throw new Error(body.hint ? `${body.error} ${body.hint}`
+                                : body.error || res.statusText);
+    }
+    cellView.dims = body.dimensions || [];
+    cellView.live = body.live !== false;
+  } catch (e) {
+    cellView.dims = [];
+    cellView.error = `Could not list the dimensions to split this cell by: `
+                   + `${e.message}`;
+  }
+  // Default to the dimensions that can actually carry a conclusion: a
+  // complete member list and not already pinned by the header filter bar.
+  if (!cellView.selected.length) {
+    cellView.selected = cellView.dims
+      .filter((d) => d.members_complete && !d.pinned && d.values.length)
+      .map((d) => d.id);
+  }
+  renderCellView();
+}
+
+async function startAttribution() {
+  if (!cellView.selected.length) { renderCellView(); return; }
+  const params = new URLSearchParams();
+  params.set('cohort', cellView.cohort);
+  params.set('mob', String(cellView.mob));
+  params.set('dims', cellView.selected.join(','));
+  if (state.measure) params.set('measure', state.measure);
+  for (const [f, v] of Object.entries(state.filters)) if (v) params.set(f, v);
+  try {
+    const res = await fetch(`/api/attribution?${params}`, { method: 'POST' });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.hint ? `${body.error} ${body.hint}`
+                                           : body.error);
+    cellView.job = body;
+    if (body.state === 'done') { cellView.result = body.result; }
+    renderCellView();
+    if (body.state !== 'done' && body.state !== 'error') pollJob();
+  } catch (e) {
+    cellView.error = e.message;
+    renderCellView();
+  }
+}
+
+function pollJob() {
+  cellView.timer = setTimeout(async () => {
+    if (!cellView.job) return;
+    try {
+      const res = await fetch('/api/attribution?job='
+        + encodeURIComponent(cellView.job.job));
+      const body = await res.json();
+      cellView.job = body;
+      if (body.state === 'done') cellView.result = body.result;
+      if (body.state === 'error') cellView.error = body.error;
+      renderCellView();
+      if (body.state !== 'done' && body.state !== 'error') pollJob();
+    } catch (e) {
+      cellView.error = e.message;
+      renderCellView();
+    }
+  }, 1200);
+}
+
+function closeCell() {
+  if (cellView.timer) { clearTimeout(cellView.timer); cellView.timer = null; }
+  selectTab('matrices', true);
+}
+
+function renderCellView() {
+  const host = el('cell-view');
+  host.innerHTML = '';
+  host.append(cellHeader());
+
+  if (cellView.error) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    card.innerHTML = `<div class="banner error" style="border:0;border-radius:6px">`
+      + `${esc(cellView.error)}</div>`;
+    host.append(card);
+    return;
+  }
+  // Listing the dimensions costs a fetch per dimension that has a sibling
+  // view, so on a cold open there is a real wait before the job can even
+  // start. Saying so beats an empty panel.
+  if (!cellView.dims) {
+    host.append(waitCard('Finding the dimensions this cell can be split by',
+                         'One lookup per dimension, to list its members.'));
+    return;
+  }
+  // An empty list is not the same as "nothing ticked". Rendering an empty
+  // picker plus "nothing selected" tells the reader to pick from a list that
+  // has nothing in it.
+  if (!cellView.dims.length) {
+    host.append(waitCard(
+      'No dimensions available',
+      'The server returned no dimensions this cell can be split by. If the '
+      + 'dashboard was started before the attribution API existed, restart it.'));
+    return;
+  }
+  host.append(dimensionPicker());
+
+  if (!cellView.selected.length) {
+    host.append(waitCard('Nothing selected',
+                         'Pick at least one dimension above to split this '
+                         + 'cell by. Each one costs a render per member.'));
+    return;
+  }
+
+  const job = cellView.job;
+  if (!job && !cellView.result) {
+    host.append(waitCard('Queuing the attribution', 'Starting the job.'));
+    return;
+  }
+  if (job && job.state !== 'done' && !cellView.result) {
+    host.append(progressCard(job));
+    return;
+  }
+  if (!cellView.result) return;
+
+  for (const dim of cellView.result.dimensions) host.append(dimensionCard(dim));
+  host.append(cellFooter(cellView.result));
+}
+
+function cellHeader() {
+  const head = document.createElement('div');
+  head.className = 'cell-head';
+
+  const chip = document.createElement('div');
+  chip.className = 'cell-chip';
+  if (cellView.swatch) {
+    chip.style.background = cellView.swatch.background;
+    chip.style.setProperty('--cell-ink', cellView.swatch.ink);
+  } else {
+    chip.style.background = 'var(--rule-soft)';
+  }
+  const c = cellView.result?.cell;
+  chip.textContent = c ? `${c.rate.toFixed(1)}` : (cellView.swatch?.text || '');
+
+  // Three states, not two: claiming to still be resolving after the attempt
+  // has already failed is the version of this that wasted someone's time.
+  let sub;
+  if (c) {
+    sub = `observed in ${esc(c.calendar)} \u00b7 bounce ${c.rate}% against a `
+        + `vintage norm of ${c.norm}% \u00b7 <strong>${signed(c.deviation_pp)}pp`
+        + `</strong> (modified z ${signed(c.z, 1)}, ${c.history_n} earlier `
+        + `cohorts) \u00b7 base ${money(c.base_m)}`;
+  } else if (cellView.error) {
+    sub = 'could not be resolved \u2014 see below';
+  } else {
+    sub = 'resolving the cell\u2026';
+  }
+
+  const ident = document.createElement('div');
+  ident.className = 'cell-ident';
+  ident.innerHTML =
+    `<h2>Cohort ${esc(cellView.cohort)} at loan age ${cellView.mob}</h2>` +
+    `<p class="sub">${sub}</p>`;
+
+  const actions = document.createElement('div');
+  actions.className = 'cell-actions';
+  const back = document.createElement('button');
+  back.type = 'button';
+  back.textContent = '\u2190 Back to the matrix';
+  back.addEventListener('click', closeCell);
+  actions.append(back);
+
+  head.append(chip, ident, actions);
+  return head;
+}
+
+function dimensionPicker() {
+  const card = document.createElement('div');
+  card.className = 'controls';
+  const note = cellView.live === false
+    ? 'Attribution needs a live Tableau connection: each slice is a '
+      + 'server-side filtered render and the cache holds only the unfiltered '
+      + 'extract.'
+    : 'Each dimension costs one Tableau render per member, a few seconds '
+      + 'each, so they run in the background.';
+
+  for (const dim of (cellView.dims || [])) {
+    const unavailable = !dim.values.length;
+    const label = document.createElement('label');
+    label.className = 'ctl check';
+    if (unavailable || !dim.members_complete) label.classList.add('partial');
+
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = cellView.selected.includes(dim.id);
+    box.disabled = dim.pinned || unavailable || cellView.live === false;
+    box.addEventListener('change', () => {
+      cellView.selected = box.checked
+        ? [...cellView.selected, dim.id]
+        : cellView.selected.filter((x) => x !== dim.id);
+      cellView.result = null;
+      startAttribution();
+      renderCellView();
+    });
+
+    const text = document.createElement('span');
+    // A dimension with no members is disabled either way, so say which kind of
+    // nothing it is rather than showing a dead "(0)".
+    text.textContent = unavailable
+      ? `${dim.label} (unavailable)`
+      : `${dim.label} (${dim.renders})`;
+    label.title = dim.pinned
+      ? `Already pinned in the header filter, so splitting by it would `
+        + `compare the slice with itself.`
+      : unavailable
+        ? `No members could be listed for this dimension, so there is `
+          + `nothing to split by. Members come from a sibling Tableau view; `
+          + `if the credentials or the connection failed, press Refresh and `
+          + `reopen this cell to retry.`
+        : (dim.caveat || `${dim.values.length} members, `
+           + `${dim.renders} renders.`)
+          + (dim.members_complete ? '' : ' Member list is incomplete.');
+    label.append(box, text);
+    card.append(label);
+  }
+
+  const p = document.createElement('p');
+  p.className = 'ctl-note';
+  p.textContent = note;
+  card.append(p);
+  return card;
+}
+
+/** A resting state with a reason, for the gaps before a job can report. */
+function waitCard(title, detail) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.innerHTML = `<h3>${esc(title)}</h3>`
+    + `<div class="card-sub">${esc(detail)}</div>`;
+  return card;
+}
+
+function progressCard(job) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  const pct = job.total ? Math.round(job.done / job.total * 100) : 4;
+  card.innerHTML =
+    `<h3>Running the attribution</h3>` +
+    `<div class="card-sub">${job.state === 'queued'
+      ? 'Waiting for the running analysis to finish. Only one runs at a time '
+        + 'so a shared Tableau instance is not hit twice over.'
+      : 'Re-fetching this cell once per slice. Each one is a filtered render '
+        + 'on the Tableau server.'}</div>` +
+    `<div class="attr-progress">` +
+    `<span class="what">${esc(job.label || 'starting')}</span>` +
+    `<span class="track"><span class="fill" style="transform:scaleX(${pct / 100})"></span></span>` +
+    `<span>${job.done}/${job.total || '?'} \u00b7 ${job.elapsed_seconds}s</span>` +
+    `</div>`;
+  return card;
+}
+
+function dimensionCard(dim) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  const r = dim.reconciliation;
+  const dev = r.deviation_pp;
+
+  card.innerHTML = `<h3>Split by ${esc(dim.label.toLowerCase())}</h3>`;
+
+  // Coverage first, deliberately: it bounds what any ranking below can claim.
+  const thin = (r.base_coverage_pct ?? 0) < 60;
+  const cov = document.createElement('div');
+  cov.className = thin ? 'cov thin' : 'cov';
+  cov.innerHTML =
+    `<span>covers <span class="n">${r.base_coverage_pct ?? '\u2014'}%</span> `
+    + `of the ${money(r.whole_base_m)} base</span>`
+    + `<span>\u00b7 explains <span class="n">${signed(r.explained_pp)}pp</span> `
+    + `of the ${signed(dev)}pp move `
+    + `(<span class="n">${r.explained_share_pct ?? '\u2014'}%</span>)</span>`
+    + `<span>\u00b7 rate ${signed(r.rate_effect_pp)}pp vs mix `
+    + `${signed(r.mix_effect_pp)}pp</span>`
+    + (thin ? `<span>\u00b7 <strong>${money(r.residual_base_m)} of the base is `
+            + `unattributed, so this cannot name a cause</strong></span>` : '');
+  card.append(cov);
+
+  const verdict = document.createElement('p');
+  verdict.className = `verdict-line ${dim.verdict.finding}`;
+  verdict.innerHTML = inlineFmt(dim.verdict.text);
+  card.append(verdict);
+
+  card.append(contributionBars(dim, dev));
+  card.append(sliceTable(dim));
+
+  const profiles = sliceProfiles(dim);
+  if (profiles) card.append(profiles);
+
+  if (dim.caveat) {
+    const cav = document.createElement('p');
+    cav.className = 'ctl-note';
+    cav.style.marginTop = '12px';
+    cav.textContent = dim.caveat;
+    card.append(cav);
+  }
+  return card;
+}
+
+/**
+ * Signed contribution bars with the lift beside them.
+ *
+ * The bar is how much the slice moved the cell; the lift is whether that is
+ * more than its size explains. Both are needed: the largest slice usually
+ * contributes most without being disproportionate, and reading the bar alone
+ * names it as a cause.
+ */
+function contributionBars(dim, deviation) {
+  const rows = dim.slices.filter((s) => s.total_effect_pp !== null);
+  if (!rows.length) {
+    const none = document.createElement('p');
+    none.className = 'ctl-note';
+    none.textContent = 'No slice had enough of its own vintage history at this '
+                     + 'loan age to be compared.';
+    return none;
+  }
+  const span = Math.max(...rows.map((s) => Math.abs(s.total_effect_pp))) || 1;
+  const anyNeg = rows.some((s) => s.total_effect_pp < 0);
+  const zero = anyNeg ? 50 : 2;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'bars';
+  rows.forEach((s, i) => {
+    const row = document.createElement('div');
+    row.className = 'bar-row';
+    const frac = Math.abs(s.total_effect_pp) / span;
+    const width = frac * (anyNeg ? 48 : 96);
+    const pos = s.total_effect_pp >= 0;
+    const lift = s.lift;
+    const cls = lift === null ? '' : (lift >= 1.5 ? 'over'
+                                   : (lift < 0.8 ? 'under' : ''));
+    row.innerHTML =
+      `<span class="who" title="${esc(s.value)}">${esc(s.value)}</span>` +
+      `<span class="bar-track" style="--zero:${zero}%">` +
+        `<span class="bar-fill" style="--i:${i};--grow:${pos ? 'left' : 'right'};` +
+        `${pos ? 'left' : 'right'}:${pos ? zero : (100 - zero)}%;` +
+        `width:${width}%;background:${pos ? '#c0392b' : '#2980b9'}"></span>` +
+      `</span>` +
+      `<span class="lift ${cls}">${signed(s.total_effect_pp)}pp` +
+      `${lift === null ? '' : ` \u00b7 ${lift.toFixed(1)}\u00d7`}</span>`;
+    wrap.append(row);
+  });
+
+  const key = document.createElement('p');
+  key.className = 'ctl-note';
+  key.style.marginTop = '10px';
+  key.innerHTML = inlineFmt(
+    'Bar length is the slice\u2019s contribution in percentage points. The '
+    + 'multiplier is its **lift**: contribution share divided by base share. '
+    + '1.0\u00d7 means it moved the cell exactly as much as its size implies; '
+    + 'above 1.5\u00d7 it is punching above its weight, which is what makes a '
+    + 'slice a driver rather than merely the biggest.');
+  wrap.append(key);
+  return wrap;
+}
+
+function sliceTable(dim) {
+  const head = ['slice', 'base', 'share now', 'share was', 'rate',
+                'its own norm', 'move pp', 'its z', 'rate eff', 'mix eff',
+                'contribution'];
+  const body = dim.slices.map((s) => {
+    const cells = [
+      esc(s.value),
+      money(s.base_m),
+      s.share_now_pct === null ? '\u2014' : `${s.share_now_pct}%`,
+      s.share_norm_pct === null ? '\u2014' : `${s.share_norm_pct}%`,
+      s.rate === null ? '\u2014' : `${s.rate}%`,
+      s.rate_norm === null ? '\u2014' : `${s.rate_norm}%`,
+      s.rate_move_pp === null ? '\u2014' : signed(s.rate_move_pp),
+      s.z === null ? '\u2014' : signed(s.z, 1),
+      s.rate_effect_pp === null ? '\u2014' : signed(s.rate_effect_pp),
+      s.mix_effect_pp === null ? '\u2014' : signed(s.mix_effect_pp),
+      s.contribution_pct === null ? '\u2014' : `${s.contribution_pct}%`,
+    ];
+    const tds = cells.map((v, i) => i === 0
+      ? `<td>${v}</td>`
+      : `<td${i === 6 && s.rate_move_pp < 0 ? ' class="num-neg"' : ''}>${v}</td>`
+    ).join('');
+    return `<tr>${tds}</tr>` + (s.note
+      ? `<tr><td colspan="${head.length}" class="muted" `
+        + `style="text-align:left;white-space:normal">${esc(s.note)}</td></tr>`
+      : '');
+  }).join('');
+  const wrap = document.createElement('div');
+  wrap.className = 'table-wrap';
+  wrap.style.marginTop = '14px';
+  wrap.innerHTML = `<table><thead><tr>${head.map((h) =>
+    `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${body}</tbody></table>`;
+  return wrap;
+}
+
+/** Each slice's ageing curve against the whole book's, for this cohort. */
+function sliceProfiles(dim) {
+  const res = cellView.result;
+  const drawable = dim.slices.filter((s) =>
+    s.profile && s.profile.some((v) => Number.isFinite(v)));
+  if (!drawable.length) return null;
+
+  const palette = ['#c0392b', '#2980b9', '#148f77', '#8e44ad', '#b7950b',
+                   '#d35400', '#2c3e50', '#7f8c8d'];
+  const series = [{
+    name: 'whole book', color: '#20292f', values: res.cell.profile,
+    width: 2.6, markers: false,
+  }].concat(drawable.map((s, i) => ({
+    // No end labels: several slices finish at the same loan age with similar
+    // rates, and the labels overprint each other into unreadable text. A
+    // legend keys them instead.
+    name: s.value, color: palette[i % palette.length],
+    values: s.profile, width: 1.6, markers: false, dashed: true,
+  })));
+
+  const holder = lineChart({
+    categories: res.mobs.map(String),
+    series,
+    yLabel: `bounce % (${esc(res.scope.measure)})`,
+    xLabel: 'MOB (months on book)',
+    yUnit: '%', height: 300, rotateX: false,
+    refLines: [{ value: res.cell.norm, label: `vintage norm ${res.cell.norm}%` }],
+    animate: motionOK(),
+  });
+
+  const card = document.createElement('div');
+  card.style.marginTop = '16px';
+  card.innerHTML = `<div class="hm-title" style="font-size:13px">`
+    + `How each slice of cohort ${esc(res.cell.cohort)} has aged</div>`
+    + `<div class="hm-meta" style="margin-bottom:6px">Solid is the whole book. `
+    + `A slice sitting above the book at every loan age was different when it `
+    + `was written; one that only separates at this loan age points at `
+    + `something that happened in ${esc(res.cell.calendar)}.</div>`;
+  card.append(holder);
+
+  const legend = document.createElement('div');
+  legend.className = 'chart-legend';
+  legend.innerHTML = series.map((s) =>
+    `<span class="key"><span class="line" style="border-top-color:${s.color};`
+    + `${s.dashed ? 'border-top-style:dashed;' : ''}"></span>`
+    + `${esc(s.name)}</span>`).join('');
+  card.append(legend);
+  return card;
+}
+
+function cellFooter(result) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  const ex = result.excluded.map((e) =>
+    `<li><code>${esc(e.id)}</code> \u2014 ${esc(e.reason)}</li>`).join('');
+  card.innerHTML =
+    `<h3>What this attribution can and cannot say</h3>` +
+    `<div class="prose">` +
+    `<p>Each slice was re-fetched from Tableau as a server-side filtered ` +
+    `render and compared with <strong>its own</strong> vintage norm at this ` +
+    `loan age, not with the whole book. A slice can therefore bounce worse ` +
+    `than the book in level while having deteriorated less than the book did, ` +
+    `and that distinction is the point of the exercise.</p>` +
+    `<p>${result.renders} renders in ${result.build_seconds}s \u00b7 scope ` +
+    `<code>${esc(result.scope.signature)}</code> \u00b7 measure ` +
+    `<code>${esc(result.scope.measure)}</code> \u00b7 rule ` +
+    `<code>${esc(result.rule.version)}</code>.</p>` +
+    `<p>Live filters that cannot split a single cell:</p><ul>${ex}</ul>` +
+    `</div>`;
+  return card;
+}
+
 // -------------------------------------------------------------------- tabs
 // The tab lives in the URL hash so a particular view can be linked or
 // bookmarked, which is how people share a finding with a colleague.
@@ -1661,14 +2278,29 @@ function selectTab(name, pushHash) {
   withTransition(() => applyTab(target, pushHash));
 }
 
+/**
+ * Dispatch a hash to either a tab or a cell drill-down.
+ *
+ * `#cell/01-2026/4` is a first-class address, so a finding can be pasted into
+ * a message and land the reader on the same decomposition rather than on the
+ * matrix with instructions to go and find a cell.
+ */
+function route(hash, pushHash) {
+  const parts = (hash || '').split('/');
+  if (parts[0] === 'cell' && parts[1] && parts[2] && Number(parts[2])) {
+    return showCell(parts[1], Number(parts[2]), pushHash);
+  }
+  return selectTab(parts[0], pushHash);
+}
+
 for (const tab of document.querySelectorAll('.tab')) {
   tab.addEventListener('click', () => selectTab(tab.dataset.tab, true));
 }
 window.addEventListener('hashchange', () =>
-  selectTab(window.location.hash.slice(1), false));
+  route(window.location.hash.slice(1), false));
 
 el('btn-refresh').addEventListener('click', () => load(true));
 window.addEventListener('scroll', hideTooltip, { passive: true });
 
-selectTab(window.location.hash.slice(1), false);
+route(window.location.hash.slice(1), false);
 load(false);

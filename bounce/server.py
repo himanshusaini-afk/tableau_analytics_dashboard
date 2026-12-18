@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .analysis import build_payload
+from .attribution import attribute, available_dimensions
 from .config import Config
 from . import viability
 from .filters import FILTERS, FILTERS_BY_ID, signature
@@ -107,21 +108,21 @@ class PayloadStore:
     def filter_options(self, prefer_live: bool | None = None) -> dict:
         """Selectable values per filter, discovered from sibling views.
 
-        Cached for the process lifetime: these are dimension members, which
-        change far more slowly than the numbers, and each one costs a fetch.
+        A successful lookup is cached for the process lifetime: dimension
+        members change far more slowly than the numbers and each one costs a
+        fetch. A FAILED lookup is not cached, so a hiccup during startup does
+        not leave the filter permanently empty.
         """
         with self._lock:
             out = []
             for spec in FILTERS:
-                if spec.id not in self._members:
-                    try:
-                        with Session(self.cfg) as session:
-                            self._members[spec.id] = \
-                                session.fetch_filter_members(spec)
-                    except (TableauError, OSError, ValueError) as e:
-                        log.warning("could not list %s members: %s",
-                                    spec.id, str(e)[:160])
-                        self._members[spec.id] = []
+                # `not ... get()` rather than `not in`: an empty list means the
+                # last attempt failed, and that has to be retried. Treating it
+                # as cached left every dimension reading "0 renders" for the
+                # life of the process after one bad fetch, with the UI
+                # disabling the controls and offering no reason.
+                if not self._members.get(spec.id):
+                    self._members[spec.id] = self._lookup_members(spec)
                 out.append({
                     "id": spec.id,
                     "label": spec.label,
@@ -130,6 +131,24 @@ class PayloadStore:
                     "values": self._members[spec.id],
                 })
             return {"filters": annotate(out, viability.load(self.cfg))}
+
+    def _lookup_members(self, spec) -> list[str]:
+        """Members for one filter, authenticating only when it is needed.
+
+        A dimension whose members are hardcoded needs no network at all, so it
+        must not be taken down by a credential failure that only concerns the
+        ones read from a sibling view. Bureau Score Band and DP Band are
+        exactly that case, and they are the two the drill-down most needs to
+        stay available.
+        """
+        if not spec.source_view:
+            return list(spec.fixed_values)
+        try:
+            with Session(self.cfg) as session:
+                return session.fetch_filter_members(spec)
+        except (TableauError, OSError, ValueError) as e:
+            log.warning("could not list %s members: %s", spec.id, str(e)[:160])
+            return []
 
     def members(self, prefer_live: bool | None = None) -> dict[str, list[str]]:
         """Candidate values per filter, for the viability probe."""
@@ -170,6 +189,145 @@ class PayloadStore:
         self._error = message
 
 
+class AttributionJobs:
+    """Background cell attributions, because each one is many Tableau renders.
+
+    A single attribution is one render per dimension member: 4 for Zone, 8 for
+    DPD Bucket, measured at 2.6-6.5s each. That cannot sit inside a request, so
+    it runs on a worker thread and the browser polls.
+
+    Only one job executes at a time. The renders within a job are already
+    serial, so letting two jobs overlap would double the load on a Tableau
+    instance that is shared with real users for no gain in wall-clock time.
+    Queued jobs report their position rather than pretending to be running.
+
+    Results are keyed by scope + cell + dimensions and kept for the payload
+    TTL, so re-opening a cell the reader already looked at is instant.
+    """
+
+    def __init__(self, cfg: Config, store: "PayloadStore"):
+        self.cfg = cfg
+        self.store = store
+        self._lock = threading.Lock()
+        self._worker = threading.Lock()
+        self._jobs: dict[str, dict] = {}
+        self._queue: list[str] = []
+
+    @staticmethod
+    def key(sig: str, measure: str, cohort: str, mob: int,
+            dims: list[str]) -> str:
+        return f"{sig}|{measure}|{cohort}|{mob}|{','.join(sorted(dims))}"
+
+    def start(self, cohort: str, mob: int, dims: list[str],
+              selected: dict[str, str] | None = None,
+              measure: str | None = None) -> dict:
+        cfg = self.cfg.with_filters(selected or {})
+        if measure:
+            cfg = cfg.for_measure(measure)
+        if not cfg.prefer_live:
+            # Filtering happens on the Tableau server and the local cache only
+            # holds the unfiltered portfolio, so there is nothing to slice.
+            raise NoDataAvailable(
+                "Attribution needs a live Tableau connection: each slice is a "
+                "server-side filtered render, and the local cache holds only "
+                "the unfiltered extract. Restart without --offline.")
+
+        job_id = self.key(signature(cfg.filters), cfg.measure, cohort, mob, dims)
+        with self._lock:
+            existing = self._jobs.get(job_id)
+            if existing and existing["state"] in ("queued", "running", "done"):
+                fresh = (existing["state"] != "done"
+                         or time.time() - existing["finished_at"]
+                         < self.cfg.payload_ttl_seconds)
+                if fresh:
+                    return self._public(job_id, existing)
+            self._jobs[job_id] = {
+                "state": "queued",
+                "cohort": cohort, "mob": mob, "dims": dims,
+                "done": 0, "total": 0, "label": "",
+                "started_at": time.time(), "finished_at": 0.0,
+                "result": None, "error": None,
+            }
+            self._queue.append(job_id)
+            position = len(self._queue)
+            self._jobs[job_id]["label"] = (
+                "waiting for the running analysis to finish"
+                if position > 1 else "starting")
+            thread = threading.Thread(target=self._run, args=(job_id, cfg),
+                                      daemon=True)
+            thread.start()
+            return self._public(job_id, self._jobs[job_id])
+
+    def _run(self, job_id: str, cfg: Config) -> None:
+        # Serialises jobs. The wait happens outside the state lock so status
+        # polling keeps working while this thread blocks.
+        with self._worker:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return
+                if job_id in self._queue:
+                    self._queue.remove(job_id)
+                job["state"] = "running"
+                job["label"] = "starting"
+
+            def progress(done: int, total: int, label: str) -> None:
+                with self._lock:
+                    job["done"] = done
+                    job["total"] = total
+                    job["label"] = label
+
+            try:
+                members = self.store.members()
+                result = attribute(cfg, job["cohort"], job["mob"],
+                                   dimension_ids=job["dims"], members=members,
+                                   progress=progress)
+            except (TableauError, NoDataAvailable, OSError, ValueError) as e:
+                with self._lock:
+                    job["state"] = "error"
+                    job["error"] = f"{type(e).__name__}: {e}"
+                    job["finished_at"] = time.time()
+                log.warning("attribution %s failed: %s", job_id, str(e)[:200])
+                return
+            except Exception as e:                              # noqa: BLE001
+                log.exception("attribution crashed")
+                with self._lock:
+                    job["state"] = "error"
+                    job["error"] = f"{type(e).__name__}: {e}"
+                    job["finished_at"] = time.time()
+                return
+
+            with self._lock:
+                job["state"] = "done"
+                job["result"] = result
+                job["done"] = job["total"]
+                job["label"] = "complete"
+                job["finished_at"] = time.time()
+            log.info("attribution %s done in %ss (%d renders)", job_id,
+                     result["build_seconds"], result["renders"])
+
+    def status(self, job_id: str) -> dict | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return None if job is None else self._public(job_id, job)
+
+    def _public(self, job_id: str, job: dict) -> dict:
+        out = {
+            "job": job_id,
+            "state": job["state"],
+            "cohort": job["cohort"], "mob": job["mob"], "dims": job["dims"],
+            "done": job["done"], "total": job["total"],
+            "label": job["label"],
+            "elapsed_seconds": round(
+                (job["finished_at"] or time.time()) - job["started_at"], 1),
+        }
+        if job["state"] == "done":
+            out["result"] = job["result"]
+        if job["state"] == "error":
+            out["error"] = job["error"]
+        return out
+
+
 def _measure_of(query: dict) -> str | None:
     """Read ?measure= from a query string.
 
@@ -201,6 +359,7 @@ def _filters_of(query: dict) -> dict[str, str]:
 class Handler(BaseHTTPRequestHandler):
     server_version = "TableauAnalytics/1.0"
     store: PayloadStore
+    jobs: AttributionJobs
     web_dir: Path
 
     # ------------------------------------------------------------- plumbing
@@ -242,7 +401,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:                                  # noqa: N802
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
-        if parsed.path == "/api/refresh":
+        if parsed.path == "/api/attribution":
+            self._start_attribution(query)
+        elif parsed.path == "/api/refresh":
             self._with_payload(force=True, prefer_live=True,
                                measure=_measure_of(query),
                                selected=_filters_of(query))
@@ -259,10 +420,64 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, self.store.filter_options())
             except Exception as e:                             # noqa: BLE001
                 self._error(HTTPStatus.BAD_GATEWAY, f"{type(e).__name__}: {e}")
+        elif path == "/api/attribution":
+            job_id = (query.get("job") or [""])[0]
+            status = self.jobs.status(job_id) if job_id else None
+            if status is None:
+                self._error(HTTPStatus.NOT_FOUND,
+                            f"no attribution job {job_id!r}",
+                            "Start one with POST /api/attribution"
+                            "?cohort=&mob=&dims=")
+            else:
+                self._json(HTTPStatus.OK, status)
+        elif path == "/api/attribution/dimensions":
+            cfg = self.store.cfg.with_filters(_filters_of(query))
+            try:
+                members = self.store.members()
+            except (TableauError, OSError) as e:
+                members = {}
+                log.warning("dimension members unavailable: %s", str(e)[:160])
+            dims = []
+            for spec in available_dimensions(cfg):
+                values = members.get(spec["id"], [])
+                dims.append({**spec, "values": values,
+                             "renders": len(values)})
+            self._json(HTTPStatus.OK, {
+                "dimensions": dims,
+                "live": cfg.prefer_live,
+                "filters": dict(cfg.filters),
+            })
         elif path == "/api/health":
             self._json(HTTPStatus.OK, self.store.health())
         else:
             self._error(HTTPStatus.NOT_FOUND, f"no route for {path}")
+
+    def _start_attribution(self, query: dict) -> None:
+        cohort = (query.get("cohort") or [""])[0].strip()
+        raw_mob = (query.get("mob") or [""])[0].strip()
+        dims = [d for d in (query.get("dims") or [""])[0].split(",") if d]
+        if not cohort or not raw_mob:
+            self._error(HTTPStatus.BAD_REQUEST,
+                        "cohort and mob are required",
+                        "e.g. /api/attribution?cohort=01-2026&mob=4&dims=Zone")
+            return
+        try:
+            mob = int(raw_mob)
+        except ValueError:
+            self._error(HTTPStatus.BAD_REQUEST, f"mob {raw_mob!r} is not a number")
+            return
+        try:
+            status = self.jobs.start(cohort, mob, dims,
+                                     selected=_filters_of(query),
+                                     measure=_measure_of(query))
+        except NoDataAvailable as e:
+            self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(e),
+                        "Attribution is a live-only feature.")
+        except Exception as e:                                  # noqa: BLE001
+            log.exception("could not start attribution")
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"{type(e).__name__}: {e}")
+        else:
+            self._json(HTTPStatus.ACCEPTED, status)
 
     def _with_payload(self, force: bool, prefer_live: bool | None = None,
                       measure: str | None = None,
@@ -322,7 +537,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def build_server(cfg: Config, store: PayloadStore) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,),
-                   {"store": store, "web_dir": cfg.web_dir})
+                   {"store": store, "jobs": AttributionJobs(cfg, store),
+                    "web_dir": cfg.web_dir})
     server = ThreadingHTTPServer((cfg.host, cfg.port), handler)
     server.daemon_threads = True
     return server

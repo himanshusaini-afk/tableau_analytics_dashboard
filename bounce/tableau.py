@@ -22,9 +22,14 @@ Endpoint notes carried over, all established by testing in the research folder:
   * `/views/{id}/data` returns a single newline byte for a dashboard. Useless.
   * `/views/{id}/allData` returns multipart form-data, one tidy CSV per inner
     worksheet, one row per (Cohort, MOB). Both T and T+ arrive in one call.
-  * `vf_` filter parameters are accepted and then silently ignored by this
-    dashboard's inner worksheets, so the numbers are always the saved view
-    state. Do not offer server-side filtering.
+  * `vf_` filter parameters DO reach this dashboard's inner worksheets, but
+    only for some fields. Zone, Partner Name, DPD Bucket, MOB Band, Bureau
+    Score Band and DP Band re-cut the matrix; Cohort, State, Select View and
+    others are accepted and silently dropped. An unknown field name also
+    returns HTTP 200, so a field is only "live" once someone has proved the
+    data moved. See bounce.filters for the allowlist and the test that
+    establishes it. (This note previously said filtering never worked at all,
+    which was an artefact of testing with the saved view's own values.)
   * VizQL Data Service returns 403 for a Viewer PAT, so arbitrary slicing is
     not available at all.
 """

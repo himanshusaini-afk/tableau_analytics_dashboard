@@ -3,6 +3,10 @@ cache/
 *.multipart
 payload*.json
 export/
+# Book size, partner exposure and segment bounce rates, lifted out of the
+# source docstrings so the code can live in a public repo. The code points
+# at this file for the numbers; keep it local.
+NOTES-portfolio-figures.md
 
 # Credentials. The dashboard reads a PAT from the environment or from a .env
 # outside this folder; neither belongs in git.
